@@ -1,0 +1,21 @@
+# macOS & Swift
+.DS_Store
+.build/
+.swiftpm/
+*.xcodeproj/
+*.xcworkspace/
+DerivedData/
+
+# Android & Gradle
+android/.gradle/
+android/build/
+android/*/build/
+android/local.properties
+*.iml
+.idea/
+.kotlin/
+
+# Coverage & Logs
+*.profraw
+*.profdata
+*.log
