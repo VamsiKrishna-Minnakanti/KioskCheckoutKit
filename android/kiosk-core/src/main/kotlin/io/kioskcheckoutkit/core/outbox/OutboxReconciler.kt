@@ -1,5 +1,8 @@
 package io.kioskcheckoutkit.core.outbox
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
@@ -81,7 +84,8 @@ data class ReconciliationBatchReport(
 )
 
 /**
- * Drives due outbox transactions through [OutboxTransport] with deterministic backoff and dead-lettering.
+ * Drives due outbox transactions through [OutboxTransport] with deterministic backoff,
+ * per-record fault isolation, and cooperative cancellation handling.
  */
 class OutboxReconciler(
     private val outbox: IdempotentOutbox,
@@ -98,34 +102,68 @@ class OutboxReconciler(
         var skipped = 0
 
         for (record in pending) {
+            currentCoroutineContext().ensureActive()
+
             if (record.nextRetryAtEpochMs > nowEpochMs) {
                 skipped += 1
                 continue
             }
 
-            when (val outcome = transport.submit(record)) {
+            val outcome = try {
+                transport.submit(record)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                OutboxSubmissionResult.TransientFailure(e.message ?: e::class.simpleName.orEmpty())
+            }
+
+            when (outcome) {
                 is OutboxSubmissionResult.Accepted -> {
-                    outbox.markReconciled(record.idempotencyKey, outcome.receiptNumber, incrementAttempt = true)
-                    reconciled += 1
+                    val receipt = outcome.receiptNumber.trim()
+                    if (receipt.isEmpty()) {
+                        when (outbox.recordTransientFailureOrQuarantine(
+                            record.idempotencyKey,
+                            "Transport returned blank receiptNumber",
+                            nowEpochMs,
+                            policy
+                        )) {
+                            FailureOutcome.DEAD_LETTERED -> deadLettered += 1
+                            FailureOutcome.RESCHEDULED -> rescheduled += 1
+                            FailureOutcome.IGNORED -> Unit
+                        }
+                    } else {
+                        outbox.markReconciled(record.idempotencyKey, receipt, incrementAttempt = true)
+                        reconciled += 1
+                    }
                 }
                 is OutboxSubmissionResult.AlreadyReconciled -> {
-                    outbox.markReconciled(record.idempotencyKey, outcome.receiptNumber, incrementAttempt = true)
-                    reconciled += 1
+                    val receipt = outcome.receiptNumber.trim()
+                    if (receipt.isEmpty()) {
+                        when (outbox.recordTransientFailureOrQuarantine(
+                            record.idempotencyKey,
+                            "Transport returned blank receiptNumber",
+                            nowEpochMs,
+                            policy
+                        )) {
+                            FailureOutcome.DEAD_LETTERED -> deadLettered += 1
+                            FailureOutcome.RESCHEDULED -> rescheduled += 1
+                            FailureOutcome.IGNORED -> Unit
+                        }
+                    } else {
+                        outbox.markReconciled(record.idempotencyKey, receipt, incrementAttempt = true)
+                        reconciled += 1
+                    }
                 }
                 is OutboxSubmissionResult.TransientFailure -> {
-                    val nextAttempt = record.attemptCount + 1
-                    if (policy.shouldQuarantine(nextAttempt)) {
-                        outbox.markDeadLetter(record.idempotencyKey, outcome.reason)
-                        deadLettered += 1
-                    } else {
-                        val delay = policy.delayMs(nextAttempt)
-                        val nextAt = try {
-                            Math.addExact(nowEpochMs, delay)
-                        } catch (_: ArithmeticException) {
-                            Long.MAX_VALUE
-                        }
-                        outbox.recordTransientFailure(record.idempotencyKey, outcome.reason, nextAt)
-                        rescheduled += 1
+                    when (outbox.recordTransientFailureOrQuarantine(
+                        record.idempotencyKey,
+                        outcome.reason,
+                        nowEpochMs,
+                        policy
+                    )) {
+                        FailureOutcome.DEAD_LETTERED -> deadLettered += 1
+                        FailureOutcome.RESCHEDULED -> rescheduled += 1
+                        FailureOutcome.IGNORED -> Unit
                     }
                 }
                 is OutboxSubmissionResult.PermanentFailure -> {

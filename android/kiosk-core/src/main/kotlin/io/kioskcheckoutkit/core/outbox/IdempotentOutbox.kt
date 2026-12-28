@@ -57,15 +57,25 @@ data class OutboxSnapshot(
     val transactions: Map<String, OutboxTransactionRecord> = emptyMap()
 )
 
+enum class FailureOutcome {
+    RESCHEDULED,
+    DEAD_LETTERED,
+    IGNORED
+}
+
 class MissingAuthorizationEvidenceException :
     IllegalStateException("Authorized transaction with positive total requires non-blank terminal authCodes")
 
 class IdempotencyConflictException(idempotencyKey: String) :
     IllegalStateException("Conflicting transaction payload for idempotencyKey=$idempotencyKey")
 
+/**
+ * Atomic persistence contract matching Swift's OutboxStore.update to prevent lost updates
+ * when multiple IdempotentOutbox instances or background workers share a store.
+ */
 interface OutboxStore {
     suspend fun read(): OutboxSnapshot
-    suspend fun write(snapshot: OutboxSnapshot)
+    suspend fun <T> update(transform: (OutboxSnapshot) -> Pair<OutboxSnapshot, T>): T
 }
 
 class InMemoryOutboxStore(initial: OutboxSnapshot = OutboxSnapshot()) : OutboxStore {
@@ -74,8 +84,10 @@ class InMemoryOutboxStore(initial: OutboxSnapshot = OutboxSnapshot()) : OutboxSt
 
     override suspend fun read(): OutboxSnapshot = mutex.withLock { snapshot }
 
-    override suspend fun write(snapshot: OutboxSnapshot) = mutex.withLock {
-        this.snapshot = snapshot
+    override suspend fun <T> update(transform: (OutboxSnapshot) -> Pair<OutboxSnapshot, T>): T = mutex.withLock {
+        val (updated, result) = transform(snapshot)
+        snapshot = updated
+        result
     }
 }
 
@@ -94,45 +106,53 @@ class FileOutboxStore(
     }
 
     override suspend fun read(): OutboxSnapshot = mutex.withLock {
+        withContext(ioDispatcher) { readSync() }
+    }
+
+    override suspend fun <T> update(transform: (OutboxSnapshot) -> Pair<OutboxSnapshot, T>): T = mutex.withLock {
         withContext(ioDispatcher) {
-            if (!file.exists()) return@withContext OutboxSnapshot()
-            json.decodeFromString(file.readText())
+            val current = readSync()
+            val (updated, result) = transform(current)
+            writeSync(updated)
+            result
         }
     }
 
-    override suspend fun write(snapshot: OutboxSnapshot): Unit = mutex.withLock {
-        withContext(ioDispatcher) {
-            val target = file.absoluteFile
-            val parent = target.parentFile ?: error("Outbox file must have a parent directory")
-            parent.mkdirs()
+    private fun readSync(): OutboxSnapshot {
+        if (!file.exists()) return OutboxSnapshot()
+        return json.decodeFromString(file.readText())
+    }
 
-            val tempPath = Files.createTempFile(parent.toPath(), "${target.name}.", ".tmp")
-            try {
-                val payload = json.encodeToString(snapshot).toByteArray(Charsets.UTF_8)
-                FileOutputStream(tempPath.toFile()).use { fos ->
-                    fos.write(payload)
-                    fos.flush()
-                    fos.fd.sync()
-                }
-                try {
-                    Files.move(
-                        tempPath,
-                        target.toPath(),
-                        StandardCopyOption.REPLACE_EXISTING,
-                        StandardCopyOption.ATOMIC_MOVE
-                    )
-                } catch (_: AtomicMoveNotSupportedException) {
-                    Files.move(
-                        tempPath,
-                        target.toPath(),
-                        StandardCopyOption.REPLACE_EXISTING
-                    )
-                }
-            } catch (t: Throwable) {
-                Files.deleteIfExists(tempPath)
-                throw t
+    private fun writeSync(snapshot: OutboxSnapshot) {
+        val target = file.absoluteFile
+        val parent = target.parentFile ?: error("Outbox file must have a parent directory")
+        parent.mkdirs()
+
+        val tempPath = Files.createTempFile(parent.toPath(), "${target.name}.", ".tmp")
+        try {
+            val payload = json.encodeToString(snapshot).toByteArray(Charsets.UTF_8)
+            FileOutputStream(tempPath.toFile()).use { fos ->
+                fos.write(payload)
+                fos.flush()
+                fos.fd.sync()
             }
-            Unit
+            try {
+                Files.move(
+                    tempPath,
+                    target.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE
+                )
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(
+                    tempPath,
+                    target.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING
+                )
+            }
+        } catch (t: Throwable) {
+            Files.deleteIfExists(tempPath)
+            throw t
         }
     }
 }
@@ -142,23 +162,22 @@ class FileOutboxStore(
  * from online/terminal-authorized transaction reconciliation.
  */
 class IdempotentOutbox(private val store: OutboxStore) {
-    private val mutex = Mutex()
 
-    suspend fun saveOfflineBasket(draft: OfflineBasketDraft) = mutex.withLock {
+    suspend fun saveOfflineBasket(draft: OfflineBasketDraft) {
         require(draft.basketId.isNotBlank()) { "basketId must not be blank" }
-        val snapshot = store.read()
-        store.write(snapshot.copy(baskets = snapshot.baskets + (draft.basketId to draft)))
+        store.update { snapshot ->
+            snapshot.copy(baskets = snapshot.baskets + (draft.basketId to draft)) to Unit
+        }
     }
 
-    suspend fun loadOfflineBasket(basketId: String): OfflineBasketDraft? = mutex.withLock {
+    suspend fun loadOfflineBasket(basketId: String): OfflineBasketDraft? =
         store.read().baskets[basketId]
-    }
 
     /**
      * Enqueues an authorized transaction idempotently by [OutboxTransactionRecord.idempotencyKey].
      * Returns `true` if inserted, `false` if an identical entry already exists.
      */
-    suspend fun enqueueAuthorizedTransaction(record: OutboxTransactionRecord): Boolean = mutex.withLock {
+    suspend fun enqueueAuthorizedTransaction(record: OutboxTransactionRecord): Boolean {
         require(record.transactionId.isNotBlank()) { "transactionId must not be blank" }
         require(record.idempotencyKey.isNotBlank()) { "idempotencyKey must not be blank" }
         require(record.basketId.isNotBlank()) { "basketId must not be blank" }
@@ -168,80 +187,101 @@ class IdempotentOutbox(private val store: OutboxStore) {
         if (record.totalPaidMinor > 0L && validAuthCodes.isEmpty()) {
             throw MissingAuthorizationEvidenceException()
         }
-        val snapshot = store.read()
-        val existing = snapshot.transactions[record.idempotencyKey]
-        if (existing != null) {
-            if (existing.basketId != record.basketId || existing.totalPaidMinor != record.totalPaidMinor) {
-                throw IdempotencyConflictException(record.idempotencyKey)
+
+        return store.update { snapshot ->
+            val existing = snapshot.transactions[record.idempotencyKey]
+            if (existing != null) {
+                if (existing.basketId != record.basketId || existing.totalPaidMinor != record.totalPaidMinor) {
+                    throw IdempotencyConflictException(record.idempotencyKey)
+                }
+                snapshot to false
+            } else {
+                snapshot.copy(transactions = snapshot.transactions + (record.idempotencyKey to record)) to true
             }
-            return false
         }
-        store.write(snapshot.copy(transactions = snapshot.transactions + (record.idempotencyKey to record)))
-        true
     }
 
-    suspend fun transaction(idempotencyKey: String): OutboxTransactionRecord? = mutex.withLock {
+    suspend fun transaction(idempotencyKey: String): OutboxTransactionRecord? =
         store.read().transactions[idempotencyKey]
-    }
 
-    suspend fun pendingTransactions(): List<OutboxTransactionRecord> = mutex.withLock {
+    suspend fun pendingTransactions(): List<OutboxTransactionRecord> =
         store.read().transactions.values
             .filter { it.status == OutboxStatus.PENDING_RECONCILIATION }
             .sortedBy { it.createdAtEpochMs }
-    }
 
-    suspend fun deadLetterTransactions(): List<OutboxTransactionRecord> = mutex.withLock {
+    suspend fun deadLetterTransactions(): List<OutboxTransactionRecord> =
         store.read().transactions.values
             .filter { it.status == OutboxStatus.DEAD_LETTER }
             .sortedBy { it.createdAtEpochMs }
-    }
 
     suspend fun markReconciled(
         idempotencyKey: String,
         receiptNumber: String,
         incrementAttempt: Boolean = false
-    ) = mutex.withLock {
+    ) {
         val trimmedReceipt = receiptNumber.trim()
         require(trimmedReceipt.isNotEmpty()) { "receiptNumber must not be blank" }
-        val snapshot = store.read()
-        val existing = snapshot.transactions[idempotencyKey] ?: return
-        if (existing.status == OutboxStatus.RECONCILED) return
-        val updated = existing.copy(
-            status = OutboxStatus.RECONCILED,
-            receiptNumber = trimmedReceipt,
-            attemptCount = if (incrementAttempt) existing.attemptCount + 1 else existing.attemptCount,
-            nextRetryAtEpochMs = 0L,
-            lastError = null
-        )
-        store.write(snapshot.copy(transactions = snapshot.transactions + (idempotencyKey to updated)))
+        store.update { snapshot ->
+            val existing = snapshot.transactions[idempotencyKey] ?: return@update snapshot to Unit
+            if (existing.status != OutboxStatus.PENDING_RECONCILIATION) return@update snapshot to Unit
+            val updated = existing.copy(
+                status = OutboxStatus.RECONCILED,
+                receiptNumber = trimmedReceipt,
+                attemptCount = if (incrementAttempt) existing.attemptCount + 1 else existing.attemptCount,
+                nextRetryAtEpochMs = 0L,
+                lastError = null
+            )
+            snapshot.copy(transactions = snapshot.transactions + (idempotencyKey to updated)) to Unit
+        }
     }
 
-    suspend fun recordTransientFailure(
+    /**
+     * Atomically increments attemptCount and either reschedules with backoff or quarantines to DEAD_LETTER.
+     */
+    suspend fun recordTransientFailureOrQuarantine(
         idempotencyKey: String,
         reason: String,
-        nextRetryAtEpochMs: Long
-    ) = mutex.withLock {
-        val snapshot = store.read()
-        val existing = snapshot.transactions[idempotencyKey] ?: return
-        if (existing.status != OutboxStatus.PENDING_RECONCILIATION) return
-        val updated = existing.copy(
-            attemptCount = existing.attemptCount + 1,
-            nextRetryAtEpochMs = maxOf(0L, nextRetryAtEpochMs),
-            lastError = reason
-        )
-        store.write(snapshot.copy(transactions = snapshot.transactions + (idempotencyKey to updated)))
+        nowEpochMs: Long,
+        policy: RetryPolicy
+    ): FailureOutcome = store.update { snapshot ->
+        val existing = snapshot.transactions[idempotencyKey] ?: return@update snapshot to FailureOutcome.IGNORED
+        if (existing.status != OutboxStatus.PENDING_RECONCILIATION) return@update snapshot to FailureOutcome.IGNORED
+        val nextAttempt = existing.attemptCount + 1
+        if (policy.shouldQuarantine(nextAttempt)) {
+            val updated = existing.copy(
+                status = OutboxStatus.DEAD_LETTER,
+                attemptCount = nextAttempt,
+                nextRetryAtEpochMs = 0L,
+                lastError = reason
+            )
+            snapshot.copy(transactions = snapshot.transactions + (idempotencyKey to updated)) to FailureOutcome.DEAD_LETTERED
+        } else {
+            val delay = policy.delayMs(nextAttempt)
+            val nextAt = try {
+                Math.addExact(nowEpochMs, delay)
+            } catch (_: ArithmeticException) {
+                Long.MAX_VALUE
+            }
+            val updated = existing.copy(
+                attemptCount = nextAttempt,
+                nextRetryAtEpochMs = maxOf(0L, nextAt),
+                lastError = reason
+            )
+            snapshot.copy(transactions = snapshot.transactions + (idempotencyKey to updated)) to FailureOutcome.RESCHEDULED
+        }
     }
 
-    suspend fun markDeadLetter(idempotencyKey: String, reason: String) = mutex.withLock {
-        val snapshot = store.read()
-        val existing = snapshot.transactions[idempotencyKey] ?: return
-        if (existing.status != OutboxStatus.PENDING_RECONCILIATION) return
-        val updated = existing.copy(
-            status = OutboxStatus.DEAD_LETTER,
-            attemptCount = existing.attemptCount + 1,
-            nextRetryAtEpochMs = 0L,
-            lastError = reason
-        )
-        store.write(snapshot.copy(transactions = snapshot.transactions + (idempotencyKey to updated)))
+    suspend fun markDeadLetter(idempotencyKey: String, reason: String) {
+        store.update { snapshot ->
+            val existing = snapshot.transactions[idempotencyKey] ?: return@update snapshot to Unit
+            if (existing.status != OutboxStatus.PENDING_RECONCILIATION) return@update snapshot to Unit
+            val updated = existing.copy(
+                status = OutboxStatus.DEAD_LETTER,
+                attemptCount = existing.attemptCount + 1,
+                nextRetryAtEpochMs = 0L,
+                lastError = reason
+            )
+            snapshot.copy(transactions = snapshot.transactions + (idempotencyKey to updated)) to Unit
+        }
     }
 }
