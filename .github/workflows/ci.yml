@@ -33,11 +33,25 @@ jobs:
           distribution: temurin
           java-version: 21
 
+      - name: Cache Robolectric Android SDK JARs
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: robolectric-sdk34-${{ hashFiles('android/kiosk-android/build.gradle.kts') }}
+          restore-keys: |
+            robolectric-sdk34-
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-home-cache-cleanup: true
 
-      - name: Run Kotlin Core and Android Robolectric tests
+      - name: Run Kotlin Core tests
         working-directory: android
-        run: ./gradlew :kiosk-core:test :kiosk-android:testDebugUnitTest --stacktrace
+        run: ./gradlew :kiosk-core:test --stacktrace
+
+      - name: Run Android Robolectric tests (with Maven fetch retry)
+        working-directory: android
+        run: |
+          ./gradlew :kiosk-android:testDebugUnitTest --stacktrace || \
+          (echo "Retrying Robolectric test after transient artifact fetch error..." && sleep 5 && ./gradlew :kiosk-android:testDebugUnitTest --stacktrace)
