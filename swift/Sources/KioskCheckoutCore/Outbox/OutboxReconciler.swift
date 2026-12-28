@@ -77,6 +77,13 @@ public struct ReconciliationBatchReport: Sendable, Equatable {
     public let deadLetteredCount: Int
     public let skippedNotDueCount: Int
 
+    public static let empty = ReconciliationBatchReport(
+        reconciledCount: 0,
+        rescheduledCount: 0,
+        deadLetteredCount: 0,
+        skippedNotDueCount: 0
+    )
+
     public init(
         reconciledCount: Int,
         rescheduledCount: Int,
@@ -90,11 +97,13 @@ public struct ReconciliationBatchReport: Sendable, Equatable {
     }
 }
 
-/// Drives due outbox transactions through [OutboxTransport] with deterministic backoff and dead-lettering.
+/// Single-flight actor driving due outbox transactions through [OutboxTransport]
+/// with deterministic backoff, dead-lettering, and structured cancellation checks.
 public actor OutboxReconciler {
     private let outbox: IdempotentOutbox
     private let transport: any OutboxTransport
     private let policy: RetryPolicy
+    private var isReconciling = false
 
     public init(
         outbox: IdempotentOutbox,
@@ -108,6 +117,13 @@ public actor OutboxReconciler {
 
     @discardableResult
     public func reconcileDue(nowEpochMs: Int64) async throws -> ReconciliationBatchReport {
+        // Single-flight gate prevents concurrent actor reentrancy from submitting duplicate records.
+        guard !isReconciling else {
+            return .empty
+        }
+        isReconciling = true
+        defer { isReconciling = false }
+
         let pending = try await outbox.pendingTransactions()
         var reconciled = 0
         var rescheduled = 0
@@ -115,6 +131,8 @@ public actor OutboxReconciler {
         var skipped = 0
 
         for record in pending {
+            try Task.checkCancellation()
+
             if record.nextRetryAtEpochMs > nowEpochMs {
                 skipped += 1
                 continue
@@ -123,28 +141,34 @@ public actor OutboxReconciler {
             let outcome = await transport.submit(record)
             switch outcome {
             case let .accepted(receiptNumber), let .alreadyReconciled(receiptNumber):
-                try await outbox.markReconciled(
-                    idempotencyKey: record.idempotencyKey,
-                    receiptNumber: receiptNumber,
-                    incrementAttempt: true
-                )
-                reconciled += 1
+                let trimmed = receiptNumber.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty {
+                    let result = try await outbox.recordTransientFailureOrQuarantine(
+                        idempotencyKey: record.idempotencyKey,
+                        reason: "Transport returned blank receiptNumber",
+                        nowEpochMs: nowEpochMs,
+                        policy: policy
+                    )
+                    if result == .deadLettered { deadLettered += 1 }
+                    else if result == .rescheduled { rescheduled += 1 }
+                } else {
+                    try await outbox.markReconciled(
+                        idempotencyKey: record.idempotencyKey,
+                        receiptNumber: trimmed,
+                        incrementAttempt: true
+                    )
+                    reconciled += 1
+                }
 
             case let .transientFailure(reason):
-                let nextAttempt = record.attemptCount + 1
-                if policy.shouldQuarantine(afterAttemptCount: nextAttempt) {
-                    try await outbox.markDeadLetter(idempotencyKey: record.idempotencyKey, reason: reason)
-                    deadLettered += 1
-                } else {
-                    let delay = policy.delayMs(forFailedAttempt: nextAttempt)
-                    let (nextAt, overflow) = nowEpochMs.addingReportingOverflow(delay)
-                    try await outbox.recordTransientFailure(
-                        idempotencyKey: record.idempotencyKey,
-                        reason: reason,
-                        nextRetryAtEpochMs: overflow ? Int64.max : nextAt
-                    )
-                    rescheduled += 1
-                }
+                let result = try await outbox.recordTransientFailureOrQuarantine(
+                    idempotencyKey: record.idempotencyKey,
+                    reason: reason,
+                    nowEpochMs: nowEpochMs,
+                    policy: policy
+                )
+                if result == .deadLettered { deadLettered += 1 }
+                else if result == .rescheduled { rescheduled += 1 }
 
             case let .permanentFailure(reason):
                 try await outbox.markDeadLetter(idempotencyKey: record.idempotencyKey, reason: reason)

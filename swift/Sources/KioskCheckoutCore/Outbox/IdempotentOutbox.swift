@@ -72,8 +72,8 @@ public struct OutboxTransactionRecord: Sendable, Codable, Equatable {
         self.status = try c.decode(OutboxStatus.self, forKey: .status)
         self.receiptNumber = try c.decodeIfPresent(String.self, forKey: .receiptNumber)
         self.createdAtEpochMs = try c.decode(Int64.self, forKey: .createdAtEpochMs)
-        self.attemptCount = try c.decodeIfPresent(Int.self, forKey: .attemptCount) ?? 0
-        self.nextRetryAtEpochMs = try c.decodeIfPresent(Int64.self, forKey: .nextRetryAtEpochMs) ?? 0
+        self.attemptCount = max(0, try c.decodeIfPresent(Int.self, forKey: .attemptCount) ?? 0)
+        self.nextRetryAtEpochMs = max(0, try c.decodeIfPresent(Int64.self, forKey: .nextRetryAtEpochMs) ?? 0)
         self.lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
     }
 }
@@ -100,6 +100,12 @@ public enum OutboxError: Error, Sendable, Equatable {
     case idempotencyConflict(idempotencyKey: String)
     case transactionNotFound(idempotencyKey: String)
     case storageFailure(String)
+}
+
+public enum FailureOutcome: Sendable, Equatable {
+    case rescheduled
+    case deadLettered
+    case ignored
 }
 
 /// Atomic persistence contract preventing actor-reentrancy lost updates.
@@ -255,7 +261,7 @@ public actor IdempotentOutbox {
             guard let existing = snapshot.transactions[idempotencyKey] else {
                 throw OutboxError.transactionNotFound(idempotencyKey: idempotencyKey)
             }
-            guard existing.status != .reconciled else { return }
+            guard existing.status == .pendingReconciliation else { return }
             snapshot.transactions[idempotencyKey] = OutboxTransactionRecord(
                 transactionId: existing.transactionId,
                 idempotencyKey: existing.idempotencyKey,
@@ -272,29 +278,52 @@ public actor IdempotentOutbox {
         }
     }
 
-    public func recordTransientFailure(
+    /// Atomically increments attemptCount and either reschedules with backoff or quarantines to deadLetter.
+    public func recordTransientFailureOrQuarantine(
         idempotencyKey: String,
         reason: String,
-        nextRetryAtEpochMs: Int64
-    ) async throws {
+        nowEpochMs: Int64,
+        policy: RetryPolicy
+    ) async throws -> FailureOutcome {
         try await store.update { snapshot in
             guard let existing = snapshot.transactions[idempotencyKey] else {
                 throw OutboxError.transactionNotFound(idempotencyKey: idempotencyKey)
             }
-            guard existing.status == .pendingReconciliation else { return }
-            snapshot.transactions[idempotencyKey] = OutboxTransactionRecord(
-                transactionId: existing.transactionId,
-                idempotencyKey: existing.idempotencyKey,
-                basketId: existing.basketId,
-                totalPaidMinor: existing.totalPaidMinor,
-                authCodes: existing.authCodes,
-                status: .pendingReconciliation,
-                receiptNumber: existing.receiptNumber,
-                createdAtEpochMs: existing.createdAtEpochMs,
-                attemptCount: existing.attemptCount + 1,
-                nextRetryAtEpochMs: max(0, nextRetryAtEpochMs),
-                lastError: reason
-            )
+            guard existing.status == .pendingReconciliation else { return .ignored }
+            let nextAttempt = existing.attemptCount + 1
+            if policy.shouldQuarantine(afterAttemptCount: nextAttempt) {
+                snapshot.transactions[idempotencyKey] = OutboxTransactionRecord(
+                    transactionId: existing.transactionId,
+                    idempotencyKey: existing.idempotencyKey,
+                    basketId: existing.basketId,
+                    totalPaidMinor: existing.totalPaidMinor,
+                    authCodes: existing.authCodes,
+                    status: .deadLetter,
+                    receiptNumber: existing.receiptNumber,
+                    createdAtEpochMs: existing.createdAtEpochMs,
+                    attemptCount: nextAttempt,
+                    nextRetryAtEpochMs: 0,
+                    lastError: reason
+                )
+                return .deadLettered
+            } else {
+                let delay = policy.delayMs(forFailedAttempt: nextAttempt)
+                let (nextAt, overflow) = nowEpochMs.addingReportingOverflow(delay)
+                snapshot.transactions[idempotencyKey] = OutboxTransactionRecord(
+                    transactionId: existing.transactionId,
+                    idempotencyKey: existing.idempotencyKey,
+                    basketId: existing.basketId,
+                    totalPaidMinor: existing.totalPaidMinor,
+                    authCodes: existing.authCodes,
+                    status: .pendingReconciliation,
+                    receiptNumber: existing.receiptNumber,
+                    createdAtEpochMs: existing.createdAtEpochMs,
+                    attemptCount: nextAttempt,
+                    nextRetryAtEpochMs: overflow ? Int64.max : max(0, nextAt),
+                    lastError: reason
+                )
+                return .rescheduled
+            }
         }
     }
 
