@@ -1,2 +1,6 @@
-# Clean-room consumer ProGuard rules for KioskCheckoutKit Android adapter
--keep class io.kioskcheckoutkit.** { *; }
+# Keep only serialization entry points required by kotlinx.serialization
+-keepattributes *Annotation*, InnerClasses
+-dontnote kotlinx.serialization.AnnotationsKt
+-keepclassmembers class io.kioskcheckoutkit.core.** {
+    *** Companion;
+}

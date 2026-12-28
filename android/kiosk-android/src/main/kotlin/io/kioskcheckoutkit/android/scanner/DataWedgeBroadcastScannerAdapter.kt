@@ -5,9 +5,11 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.Build
+import android.os.SystemClock
 import io.kioskcheckoutkit.core.scanner.ScanBurstDebouncer
 import io.kioskcheckoutkit.core.scanner.ScanEvent
 import io.kioskcheckoutkit.core.scanner.ScannerSource
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
@@ -24,19 +26,28 @@ object DataWedgeIntentContract {
 
 /**
  * Clean-room Android BroadcastReceiver adapter for DataWedge-style hardware barcode scanners
- * with built-in duplicate-scan burst cooldown suppression.
+ * with monotonic-clock duplicate-scan burst cooldown suppression and thread-safe lifecycle.
  */
 class DataWedgeBroadcastScannerAdapter(
     private val action: String,
     cooldownMs: Long = 750L,
-    private val clockMs: () -> Long = System::currentTimeMillis
+    private val clockMs: () -> Long = SystemClock::elapsedRealtime
 ) : ScannerSource {
 
+    init {
+        require(action.isNotBlank()) { "Broadcast action must not be blank" }
+    }
+
     private val debouncer = ScanBurstDebouncer(cooldownMs)
-    private val _scans = MutableSharedFlow<ScanEvent>(extraBufferCapacity = 64)
+    private val _scans = MutableSharedFlow<ScanEvent>(
+        extraBufferCapacity = 64,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
     override val scans: Flow<ScanEvent> = _scans.asSharedFlow()
 
+    private val lifecycleLock = Any()
     private var registeredReceiver: BroadcastReceiver? = null
+    private var registeredContext: Context? = null
 
     fun handleIntent(intent: Intent): Boolean {
         if (intent.action != action) return false
@@ -63,12 +74,20 @@ class DataWedgeBroadcastScannerAdapter(
     }
 
     /**
-     * Registers a dynamic BroadcastReceiver for [action].
-     * Defaults to [Context.RECEIVER_NOT_EXPORTED] on Android 13+; set [exported] = true
-     * only when receiving cross-process broadcasts from an enterprise scanner service.
+     * Registers a dynamic BroadcastReceiver on `context.applicationContext` for [action].
+     *
+     * - On Android 13+ (API 33+), defaults to [Context.RECEIVER_NOT_EXPORTED]; pass `exported = true`
+     *   only when receiving cross-process broadcasts from an enterprise scanner service.
+     * - Pass [senderPermission] (ideally a signature-level permission) to restrict which senders can
+     *   deliver scan intents, especially on API 26-32 where `RECEIVER_NOT_EXPORTED` is unavailable.
      */
-    fun register(context: Context, exported: Boolean = false) {
+    fun register(
+        context: Context,
+        exported: Boolean = false,
+        senderPermission: String? = null
+    ) = synchronized(lifecycleLock) {
         if (registeredReceiver != null) return
+        val appContext = context.applicationContext ?: context
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(ctx: Context?, intent: Intent?) {
                 if (intent != null) {
@@ -79,20 +98,26 @@ class DataWedgeBroadcastScannerAdapter(
         val filter = IntentFilter(action)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val flags = if (exported) Context.RECEIVER_EXPORTED else Context.RECEIVER_NOT_EXPORTED
-            context.registerReceiver(receiver, filter, flags)
+            appContext.registerReceiver(receiver, filter, senderPermission, null, flags)
         } else {
             @Suppress("UnspecifiedRegisterReceiverFlag")
-            context.registerReceiver(receiver, filter)
+            appContext.registerReceiver(receiver, filter, senderPermission, null)
         }
         registeredReceiver = receiver
+        registeredContext = appContext
     }
 
-    fun unregister(context: Context) {
+    fun unregister(): Unit = synchronized(lifecycleLock) {
         val receiver = registeredReceiver ?: return
+        val appContext = registeredContext
         try {
-            context.unregisterReceiver(receiver)
+            appContext?.unregisterReceiver(receiver)
+        } catch (_: IllegalArgumentException) {
+            // Receiver already unregistered by OS or lifecycle teardown
         } finally {
             registeredReceiver = null
+            registeredContext = null
         }
+        Unit
     }
 }
