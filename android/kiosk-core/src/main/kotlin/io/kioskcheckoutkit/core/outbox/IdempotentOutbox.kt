@@ -2,10 +2,16 @@ package io.kioskcheckoutkit.core.outbox
 
 import io.kioskcheckoutkit.core.basket.BasketLineItem
 import java.io.File
+import java.io.FileOutputStream
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -19,7 +25,10 @@ data class OfflineBasketDraft(
 
 @Serializable
 enum class OutboxStatus {
+    @SerialName("pendingReconciliation")
     PENDING_RECONCILIATION,
+
+    @SerialName("reconciled")
     RECONCILED
 }
 
@@ -37,12 +46,16 @@ data class OutboxTransactionRecord(
 
 @Serializable
 data class OutboxSnapshot(
+    val schemaVersion: Int = 1,
     val baskets: Map<String, OfflineBasketDraft> = emptyMap(),
     val transactions: Map<String, OutboxTransactionRecord> = emptyMap()
 )
 
 class MissingAuthorizationEvidenceException :
-    IllegalStateException("Authorized transaction with positive total requires terminal authCodes")
+    IllegalStateException("Authorized transaction with positive total requires non-blank terminal authCodes")
+
+class IdempotencyConflictException(idempotencyKey: String) :
+    IllegalStateException("Conflicting transaction payload for idempotencyKey=$idempotencyKey")
 
 interface OutboxStore {
     suspend fun read(): OutboxSnapshot
@@ -60,29 +73,61 @@ class InMemoryOutboxStore(initial: OutboxSnapshot = OutboxSnapshot()) : OutboxSt
     }
 }
 
-class FileOutboxStore(private val file: File) : OutboxStore {
+/**
+ * Crash-safe JSON file store executing disk I/O on [ioDispatcher], syncing to disk via `fd.sync()`,
+ * and atomically replacing the target file (with fallback for non-atomic filesystems).
+ */
+class FileOutboxStore(
+    private val file: File,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+) : OutboxStore {
     private val mutex = Mutex()
     private val json = Json {
-        prettyPrint = true
+        prettyPrint = false
         ignoreUnknownKeys = true
     }
 
     override suspend fun read(): OutboxSnapshot = mutex.withLock {
-        if (!file.exists()) return OutboxSnapshot()
-        json.decodeFromString(file.readText())
+        withContext(ioDispatcher) {
+            if (!file.exists()) return@withContext OutboxSnapshot()
+            json.decodeFromString(file.readText())
+        }
     }
 
     override suspend fun write(snapshot: OutboxSnapshot): Unit = mutex.withLock {
-        file.parentFile?.mkdirs()
-        val tempFile = File(file.parentFile, "${file.name}.tmp")
-        tempFile.writeText(json.encodeToString(snapshot))
-        Files.move(
-            tempFile.toPath(),
-            file.toPath(),
-            StandardCopyOption.REPLACE_EXISTING,
-            StandardCopyOption.ATOMIC_MOVE
-        )
-        Unit
+        withContext(ioDispatcher) {
+            val target = file.absoluteFile
+            val parent = target.parentFile ?: error("Outbox file must have a parent directory")
+            parent.mkdirs()
+
+            val tempPath = Files.createTempFile(parent.toPath(), "${target.name}.", ".tmp")
+            try {
+                val payload = json.encodeToString(snapshot).toByteArray(Charsets.UTF_8)
+                FileOutputStream(tempPath.toFile()).use { fos ->
+                    fos.write(payload)
+                    fos.flush()
+                    fos.fd.sync()
+                }
+                try {
+                    Files.move(
+                        tempPath,
+                        target.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.ATOMIC_MOVE
+                    )
+                } catch (_: AtomicMoveNotSupportedException) {
+                    Files.move(
+                        tempPath,
+                        target.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING
+                    )
+                }
+            } catch (t: Throwable) {
+                Files.deleteIfExists(tempPath)
+                throw t
+            }
+            Unit
+        }
     }
 }
 
@@ -94,6 +139,7 @@ class IdempotentOutbox(private val store: OutboxStore) {
     private val mutex = Mutex()
 
     suspend fun saveOfflineBasket(draft: OfflineBasketDraft) = mutex.withLock {
+        require(draft.basketId.isNotBlank()) { "basketId must not be blank" }
         val snapshot = store.read()
         store.write(snapshot.copy(baskets = snapshot.baskets + (draft.basketId to draft)))
     }
@@ -104,14 +150,24 @@ class IdempotentOutbox(private val store: OutboxStore) {
 
     /**
      * Enqueues an authorized transaction idempotently by [OutboxTransactionRecord.idempotencyKey].
-     * Returns `true` if inserted, `false` if an entry with the same key already exists.
+     * Returns `true` if inserted, `false` if an identical entry already exists.
      */
     suspend fun enqueueAuthorizedTransaction(record: OutboxTransactionRecord): Boolean = mutex.withLock {
-        if (record.totalPaidMinor > 0L && record.authCodes.isEmpty()) {
+        require(record.transactionId.isNotBlank()) { "transactionId must not be blank" }
+        require(record.idempotencyKey.isNotBlank()) { "idempotencyKey must not be blank" }
+        require(record.basketId.isNotBlank()) { "basketId must not be blank" }
+        require(record.totalPaidMinor >= 0L) { "totalPaidMinor must be non-negative" }
+
+        val validAuthCodes = record.authCodes.filter { it.isNotBlank() }
+        if (record.totalPaidMinor > 0L && validAuthCodes.isEmpty()) {
             throw MissingAuthorizationEvidenceException()
         }
         val snapshot = store.read()
-        if (snapshot.transactions.containsKey(record.idempotencyKey)) {
+        val existing = snapshot.transactions[record.idempotencyKey]
+        if (existing != null) {
+            if (existing.basketId != record.basketId || existing.totalPaidMinor != record.totalPaidMinor) {
+                throw IdempotencyConflictException(record.idempotencyKey)
+            }
             return false
         }
         store.write(snapshot.copy(transactions = snapshot.transactions + (record.idempotencyKey to record)))
@@ -125,11 +181,14 @@ class IdempotentOutbox(private val store: OutboxStore) {
     }
 
     suspend fun markReconciled(idempotencyKey: String, receiptNumber: String) = mutex.withLock {
+        val trimmedReceipt = receiptNumber.trim()
+        require(trimmedReceipt.isNotEmpty()) { "receiptNumber must not be blank" }
         val snapshot = store.read()
         val existing = snapshot.transactions[idempotencyKey] ?: return
+        if (existing.status == OutboxStatus.RECONCILED) return
         val updated = existing.copy(
             status = OutboxStatus.RECONCILED,
-            receiptNumber = receiptNumber
+            receiptNumber = trimmedReceipt
         )
         store.write(snapshot.copy(transactions = snapshot.transactions + (idempotencyKey to updated)))
     }

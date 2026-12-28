@@ -1,10 +1,15 @@
 package io.kioskcheckoutkit.core.basket
 
+import java.math.BigInteger
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
 @Serializable
 enum class TaxRoundingMode {
+    @SerialName("halfUp")
     HALF_UP,
+
+    @SerialName("halfEven")
     HALF_EVEN
 }
 
@@ -17,8 +22,14 @@ data class TaxConfiguration(
     val cashRoundingIncrementMinor: Long = 1L
 ) {
     init {
-        require(taxRateBasisPoints >= 0) { "taxRateBasisPoints must be non-negative" }
+        require(taxRateBasisPoints in 0..MAX_BASIS_POINTS) {
+            "taxRateBasisPoints must be in 0..$MAX_BASIS_POINTS"
+        }
         require(cashRoundingIncrementMinor >= 1L) { "cashRoundingIncrementMinor must be >= 1" }
+    }
+
+    companion object {
+        const val MAX_BASIS_POINTS = 100_000
     }
 }
 
@@ -61,10 +72,11 @@ data class BasketTotals(
 
 /**
  * Deterministic integer-only basket, tax, and cash-rounding engine.
- * Uses 64-bit minor units to eliminate IEEE-754 floating-point drift across platforms.
+ * Uses 64-bit minor units with overflow-safe intermediate arithmetic matching Swift's BasketCalculator.
  */
 object BasketCalculator {
-    private const val BASIS_POINTS_SCALE = 10_000L
+    private val BASIS_POINTS_SCALE = BigInteger.valueOf(10_000L)
+    private val HALF_SCALE = BigInteger.valueOf(5_000L)
 
     fun calculate(items: List<BasketLineItem>, taxConfig: TaxConfiguration): BasketTotals {
         var subtotal = 0L
@@ -72,14 +84,14 @@ object BasketCalculator {
         var taxableSubtotal = 0L
 
         for (item in items) {
-            val lineGross = item.unitPriceMinor * item.quantity.toLong()
+            val lineGross = saturatingMultiply(item.unitPriceMinor, item.quantity.toLong())
             val cappedDiscount = minOf(item.discountMinor, lineGross)
             val lineNet = lineGross - cappedDiscount
 
-            subtotal += lineGross
-            discountTotal += cappedDiscount
+            subtotal = saturatingAdd(subtotal, lineGross)
+            discountTotal = saturatingAdd(discountTotal, cappedDiscount)
             if (item.taxable) {
-                taxableSubtotal += lineNet
+                taxableSubtotal = saturatingAdd(taxableSubtotal, lineNet)
             }
         }
 
@@ -89,7 +101,7 @@ object BasketCalculator {
             roundingMode = taxConfig.roundingMode
         )
 
-        val grandTotal = (subtotal - discountTotal) + taxTotal
+        val grandTotal = saturatingAdd(subtotal - discountTotal, taxTotal)
         val cashTotal = roundForCash(
             amountMinor = grandTotal,
             incrementMinor = taxConfig.cashRoundingIncrementMinor
@@ -105,34 +117,52 @@ object BasketCalculator {
         )
     }
 
+    /**
+     * Computes tax in minor units using exact BigInteger intermediate division
+     * so large subtotals never overflow Long.
+     */
     fun computeTaxMinor(
         taxableMinor: Long,
         rateBasisPoints: Long,
         roundingMode: TaxRoundingMode
     ): Long {
         if (taxableMinor <= 0L || rateBasisPoints <= 0L) return 0L
-        val numerator = taxableMinor * rateBasisPoints
-        val quotient = numerator / BASIS_POINTS_SCALE
-        val remainder = numerator % BASIS_POINTS_SCALE
-        val half = BASIS_POINTS_SCALE / 2L
+        val numerator = BigInteger.valueOf(taxableMinor).multiply(BigInteger.valueOf(rateBasisPoints))
+        val divAndRem = numerator.divideAndRemainder(BASIS_POINTS_SCALE)
+        val quotient = divAndRem[0]
+        val remainder = divAndRem[1]
 
-        return when (roundingMode) {
-            TaxRoundingMode.HALF_UP -> if (remainder >= half) quotient + 1L else quotient
+        val rounded = when (roundingMode) {
+            TaxRoundingMode.HALF_UP -> if (remainder >= HALF_SCALE) quotient.add(BigInteger.ONE) else quotient
             TaxRoundingMode.HALF_EVEN -> when {
-                remainder > half -> quotient + 1L
-                remainder < half -> quotient
-                else -> if (quotient % 2L == 0L) quotient else quotient + 1L
+                remainder > HALF_SCALE -> quotient.add(BigInteger.ONE)
+                remainder < HALF_SCALE -> quotient
+                else -> if (quotient.testBit(0)) quotient.add(BigInteger.ONE) else quotient
             }
         }
+        return if (rounded > BigInteger.valueOf(Long.MAX_VALUE)) Long.MAX_VALUE else rounded.longValueExact()
     }
 
     fun roundForCash(amountMinor: Long, incrementMinor: Long): Long {
         if (incrementMinor <= 1L || amountMinor <= 0L) return amountMinor
         val remainder = amountMinor % incrementMinor
-        return if (remainder * 2L >= incrementMinor) {
-            amountMinor + (incrementMinor - remainder)
+        val distanceToNext = incrementMinor - remainder
+        return if (remainder >= distanceToNext) {
+            saturatingAdd(amountMinor, distanceToNext)
         } else {
             amountMinor - remainder
         }
+    }
+
+    private fun saturatingAdd(lhs: Long, rhs: Long): Long = try {
+        Math.addExact(lhs, rhs)
+    } catch (_: ArithmeticException) {
+        Long.MAX_VALUE
+    }
+
+    private fun saturatingMultiply(lhs: Long, rhs: Long): Long = try {
+        Math.multiplyExact(lhs, rhs)
+    } catch (_: ArithmeticException) {
+        Long.MAX_VALUE
     }
 }

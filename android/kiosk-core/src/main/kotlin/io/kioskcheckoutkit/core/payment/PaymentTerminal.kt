@@ -11,7 +11,11 @@ data class TerminalAuthorizationRequest(
     val idempotencyKey: String,
     val amountMinor: Long,
     val tenderKind: TenderKind = TenderKind.CARD
-)
+) {
+    init {
+        require(amountMinor >= 0L) { "amountMinor must be non-negative" }
+    }
+}
 
 sealed interface TerminalAuthorizationResult {
     data class Approved(
@@ -35,6 +39,7 @@ sealed interface TerminalAuthorizationResult {
 sealed interface VoidResult {
     data class Voided(val idempotencyKey: String, val alreadyVoided: Boolean) : VoidResult
     data class NotFound(val idempotencyKey: String) : VoidResult
+    data class NotVoidable(val idempotencyKey: String) : VoidResult
 }
 
 /**
@@ -72,6 +77,10 @@ class FaultInjectingTerminalSimulator(
     }
 
     override suspend fun authorize(request: TerminalAuthorizationRequest): TerminalAuthorizationResult {
+        mutex.withLock {
+            recordedByIdempotencyKey[request.idempotencyKey]?.let { return it }
+        }
+
         val latency = mutex.withLock { simulatedLatencyMs }
         if (latency > 0L) {
             delay(latency)
@@ -103,8 +112,15 @@ class FaultInjectingTerminalSimulator(
     }
 
     override suspend fun voidAuthorization(idempotencyKey: String): VoidResult = mutex.withLock {
-        if (!recordedByIdempotencyKey.containsKey(idempotencyKey)) {
-            return VoidResult.NotFound(idempotencyKey)
+        val existing = recordedByIdempotencyKey[idempotencyKey]
+            ?: return VoidResult.NotFound(idempotencyKey)
+        val isVoidable = when (existing) {
+            is TerminalAuthorizationResult.Approved,
+            is TerminalAuthorizationResult.PartialApproval -> true
+            is TerminalAuthorizationResult.Fault -> existing.faultKind.requiresVoidCheck
+        }
+        if (!isVoidable) {
+            return VoidResult.NotVoidable(idempotencyKey)
         }
         val alreadyVoided = !voidedKeys.add(idempotencyKey)
         VoidResult.Voided(idempotencyKey = idempotencyKey, alreadyVoided = alreadyVoided)
