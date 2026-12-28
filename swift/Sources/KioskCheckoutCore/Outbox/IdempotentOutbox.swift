@@ -49,13 +49,16 @@ public struct OutboxTransactionRecord: Sendable, Codable, Equatable {
 }
 
 public struct OutboxSnapshot: Sendable, Codable, Equatable {
+    public var schemaVersion: Int
     public var baskets: [String: OfflineBasketDraft]
     public var transactions: [String: OutboxTransactionRecord]
 
     public init(
+        schemaVersion: Int = 1,
         baskets: [String: OfflineBasketDraft] = [:],
         transactions: [String: OutboxTransactionRecord] = [:]
     ) {
+        self.schemaVersion = schemaVersion
         self.baskets = baskets
         self.transactions = transactions
     }
@@ -63,11 +66,15 @@ public struct OutboxSnapshot: Sendable, Codable, Equatable {
 
 public enum OutboxError: Error, Sendable, Equatable {
     case missingAuthorizationEvidence
+    case invalidRecord(String)
+    case idempotencyConflict(idempotencyKey: String)
+    case transactionNotFound(idempotencyKey: String)
 }
 
+/// Atomic persistence contract preventing actor-reentrancy lost updates.
 public protocol OutboxStore: Sendable {
     func read() async throws -> OutboxSnapshot
-    func write(_ snapshot: OutboxSnapshot) async throws
+    func update<T: Sendable>(_ transform: @Sendable (inout OutboxSnapshot) throws -> T) async throws -> T
 }
 
 public actor InMemoryOutboxStore: OutboxStore {
@@ -81,8 +88,11 @@ public actor InMemoryOutboxStore: OutboxStore {
         snapshot
     }
 
-    public func write(_ snapshot: OutboxSnapshot) async throws {
-        self.snapshot = snapshot
+    public func update<T: Sendable>(_ transform: @Sendable (inout OutboxSnapshot) throws -> T) async throws -> T {
+        var copy = snapshot
+        let result = try transform(&copy)
+        snapshot = copy
+        return result
     }
 }
 
@@ -94,22 +104,40 @@ public actor FileOutboxStore: OutboxStore {
     public init(fileURL: URL) {
         self.fileURL = fileURL
         let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.outputFormatting = [.sortedKeys]
         self.encoder = encoder
         self.decoder = JSONDecoder()
     }
 
     public func read() async throws -> OutboxSnapshot {
-        guard FileManager.default.fileExists(atPath: fileURL.path) else {
-            return OutboxSnapshot()
-        }
-        let data = try Data(contentsOf: fileURL)
-        return try decoder.decode(OutboxSnapshot.self, from: data)
+        try readSync()
     }
 
-    public func write(_ snapshot: OutboxSnapshot) async throws {
+    public func update<T: Sendable>(_ transform: @Sendable (inout OutboxSnapshot) throws -> T) async throws -> T {
+        var snapshot = try readSync()
+        let result = try transform(&snapshot)
+        try writeSync(snapshot)
+        return result
+    }
+
+    private func readSync() throws -> OutboxSnapshot {
+        do {
+            let data = try Data(contentsOf: fileURL)
+            return try decoder.decode(OutboxSnapshot.self, from: data)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return OutboxSnapshot()
+        }
+    }
+
+    private func writeSync(_ snapshot: OutboxSnapshot) throws {
+        let parentDir = fileURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
         let data = try encoder.encode(snapshot)
+        #if os(iOS)
+        try data.write(to: fileURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        #else
         try data.write(to: fileURL, options: [.atomic])
+        #endif
     }
 }
 
@@ -123,9 +151,12 @@ public actor IdempotentOutbox {
     }
 
     public func saveOfflineBasket(_ draft: OfflineBasketDraft) async throws {
-        var snapshot = try await store.read()
-        snapshot.baskets[draft.basketId] = draft
-        try await store.write(snapshot)
+        guard !draft.basketId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw OutboxError.invalidRecord("basketId must not be blank")
+        }
+        try await store.update { snapshot in
+            snapshot.baskets[draft.basketId] = draft
+        }
     }
 
     public func loadOfflineBasket(basketId: String) async throws -> OfflineBasketDraft? {
@@ -134,19 +165,31 @@ public actor IdempotentOutbox {
     }
 
     /// Enqueues an authorized transaction idempotently by `idempotencyKey`.
-    /// Returns `true` if inserted, `false` if an entry with the same `idempotencyKey` already exists.
+    /// Returns `true` if inserted, `false` if an identical entry already exists.
     @discardableResult
     public func enqueueAuthorizedTransaction(_ record: OutboxTransactionRecord) async throws -> Bool {
-        if record.totalPaidMinor > 0 && record.authCodes.isEmpty {
+        guard !record.transactionId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !record.idempotencyKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !record.basketId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              record.totalPaidMinor >= 0
+        else {
+            throw OutboxError.invalidRecord("Invalid transaction identifiers or negative total")
+        }
+        let validAuthCodes = record.authCodes.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        if record.totalPaidMinor > 0 && validAuthCodes.isEmpty {
             throw OutboxError.missingAuthorizationEvidence
         }
-        var snapshot = try await store.read()
-        if snapshot.transactions[record.idempotencyKey] != nil {
-            return false
+
+        return try await store.update { snapshot in
+            if let existing = snapshot.transactions[record.idempotencyKey] {
+                if existing.basketId != record.basketId || existing.totalPaidMinor != record.totalPaidMinor {
+                    throw OutboxError.idempotencyConflict(idempotencyKey: record.idempotencyKey)
+                }
+                return false
+            }
+            snapshot.transactions[record.idempotencyKey] = record
+            return true
         }
-        snapshot.transactions[record.idempotencyKey] = record
-        try await store.write(snapshot)
-        return true
     }
 
     public func pendingTransactions() async throws -> [OutboxTransactionRecord] {
@@ -157,18 +200,25 @@ public actor IdempotentOutbox {
     }
 
     public func markReconciled(idempotencyKey: String, receiptNumber: String) async throws {
-        var snapshot = try await store.read()
-        guard let existing = snapshot.transactions[idempotencyKey] else { return }
-        snapshot.transactions[idempotencyKey] = OutboxTransactionRecord(
-            transactionId: existing.transactionId,
-            idempotencyKey: existing.idempotencyKey,
-            basketId: existing.basketId,
-            totalPaidMinor: existing.totalPaidMinor,
-            authCodes: existing.authCodes,
-            status: .reconciled,
-            receiptNumber: receiptNumber,
-            createdAtEpochMs: existing.createdAtEpochMs
-        )
-        try await store.write(snapshot)
+        let trimmedReceipt = receiptNumber.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedReceipt.isEmpty else {
+            throw OutboxError.invalidRecord("receiptNumber must not be blank")
+        }
+        try await store.update { snapshot in
+            guard let existing = snapshot.transactions[idempotencyKey] else {
+                throw OutboxError.transactionNotFound(idempotencyKey: idempotencyKey)
+            }
+            guard existing.status != .reconciled else { return }
+            snapshot.transactions[idempotencyKey] = OutboxTransactionRecord(
+                transactionId: existing.transactionId,
+                idempotencyKey: existing.idempotencyKey,
+                basketId: existing.basketId,
+                totalPaidMinor: existing.totalPaidMinor,
+                authCodes: existing.authCodes,
+                status: .reconciled,
+                receiptNumber: trimmedReceipt,
+                createdAtEpochMs: existing.createdAtEpochMs
+            )
+        }
     }
 }

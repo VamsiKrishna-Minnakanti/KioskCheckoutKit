@@ -14,7 +14,7 @@ public struct TerminalAuthorizationRequest: Sendable, Codable, Equatable {
     ) {
         self.attemptId = attemptId
         self.idempotencyKey = idempotencyKey
-        self.amountMinor = amountMinor
+        self.amountMinor = max(0, amountMinor)
         self.tenderKind = tenderKind
     }
 }
@@ -28,6 +28,7 @@ public enum TerminalAuthorizationResult: Sendable, Equatable {
 public enum VoidResult: Sendable, Equatable {
     case voided(idempotencyKey: String, alreadyVoided: Bool)
     case notFound(idempotencyKey: String)
+    case notVoidable(idempotencyKey: String)
 }
 
 /// Vendor-agnostic payment terminal driver contract (no proprietary SDK types).
@@ -45,29 +46,37 @@ public enum SimulatedTerminalOutcome: Sendable, Equatable {
 /// Fault-injecting payment terminal simulator supporting all kiosk edge cases out of the box.
 public actor FaultInjectingTerminalSimulator: PaymentTerminalDriver {
     private var nextOutcome: SimulatedTerminalOutcome
-    private var simulatedLatencyNs: UInt64
+    private var simulatedLatencyMs: Int64
     private var recordedByIdempotencyKey: [String: TerminalAuthorizationResult] = [:]
     private var voidedKeys: Set<String> = []
 
     public init(
         defaultOutcome: SimulatedTerminalOutcome = .approved(authCode: "SIM-OK"),
-        simulatedLatencyMs: UInt64 = 0
+        simulatedLatencyMs: Int64 = 0
     ) {
         self.nextOutcome = defaultOutcome
-        self.simulatedLatencyNs = simulatedLatencyMs * 1_000_000
+        self.simulatedLatencyMs = max(0, simulatedLatencyMs)
     }
 
     public func setNextOutcome(_ outcome: SimulatedTerminalOutcome) {
         self.nextOutcome = outcome
     }
 
-    public func setSimulatedLatencyMs(_ latencyMs: UInt64) {
-        self.simulatedLatencyNs = latencyMs * 1_000_000
+    public func setSimulatedLatencyMs(_ latencyMs: Int64) {
+        self.simulatedLatencyMs = max(0, latencyMs)
     }
 
     public func authorize(_ request: TerminalAuthorizationRequest) async -> TerminalAuthorizationResult {
-        if simulatedLatencyNs > 0 {
-            try? await Task.sleep(nanoseconds: simulatedLatencyNs)
+        if let existing = recordedByIdempotencyKey[request.idempotencyKey] {
+            return existing
+        }
+
+        if simulatedLatencyMs > 0 {
+            do {
+                try await Task.sleep(for: .milliseconds(simulatedLatencyMs))
+            } catch {
+                return .fault(attemptId: request.attemptId, faultKind: .timeout)
+            }
         }
 
         if let existing = recordedByIdempotencyKey[request.idempotencyKey] {
@@ -98,8 +107,18 @@ public actor FaultInjectingTerminalSimulator: PaymentTerminalDriver {
     }
 
     public func voidAuthorization(idempotencyKey: String) async -> VoidResult {
-        guard recordedByIdempotencyKey[idempotencyKey] != nil else {
+        guard let existing = recordedByIdempotencyKey[idempotencyKey] else {
             return .notFound(idempotencyKey: idempotencyKey)
+        }
+        let isVoidable: Bool
+        switch existing {
+        case .approved, .partialApproval:
+            isVoidable = true
+        case let .fault(_, faultKind):
+            isVoidable = faultKind.requiresVoidCheck
+        }
+        guard isVoidable else {
+            return .notVoidable(idempotencyKey: idempotencyKey)
         }
         if voidedKeys.contains(idempotencyKey) {
             return .voided(idempotencyKey: idempotencyKey, alreadyVoided: true)

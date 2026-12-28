@@ -6,6 +6,8 @@ public enum TaxRoundingMode: String, Sendable, Codable, Equatable {
 }
 
 public struct TaxConfiguration: Sendable, Codable, Equatable {
+    public static let maxBasisPoints: Int = 100_000
+
     /// Tax rate expressed in basis points (10_000 = 100%, 825 = 8.25%).
     public let taxRateBasisPoints: Int
     public let roundingMode: TaxRoundingMode
@@ -17,7 +19,7 @@ public struct TaxConfiguration: Sendable, Codable, Equatable {
         roundingMode: TaxRoundingMode = .halfUp,
         cashRoundingIncrementMinor: Int64 = 1
     ) {
-        self.taxRateBasisPoints = max(0, taxRateBasisPoints)
+        self.taxRateBasisPoints = min(max(0, taxRateBasisPoints), Self.maxBasisPoints)
         self.roundingMode = roundingMode
         self.cashRoundingIncrementMinor = max(1, cashRoundingIncrementMinor)
     }
@@ -83,7 +85,7 @@ public struct BasketTotals: Sendable, Codable, Equatable {
 }
 
 /// Deterministic integer-only basket, tax, and cash-rounding engine.
-/// Uses 64-bit minor units to eliminate IEEE-754 floating-point drift across platforms.
+/// Uses 64-bit minor units with overflow-safe intermediate arithmetic.
 public enum BasketCalculator {
     private static let basisPointsScale: Int64 = 10_000
 
@@ -96,14 +98,14 @@ public enum BasketCalculator {
         var taxableSubtotal: Int64 = 0
 
         for item in items {
-            let lineGross = item.unitPriceMinor * Int64(item.quantity)
+            let lineGross = saturatingMultiply(item.unitPriceMinor, Int64(item.quantity))
             let cappedDiscount = min(item.discountMinor, lineGross)
             let lineNet = lineGross - cappedDiscount
 
-            subtotal += lineGross
-            discountTotal += cappedDiscount
+            subtotal = saturatingAdd(subtotal, lineGross)
+            discountTotal = saturatingAdd(discountTotal, cappedDiscount)
             if item.taxable {
-                taxableSubtotal += lineNet
+                taxableSubtotal = saturatingAdd(taxableSubtotal, lineNet)
             }
         }
 
@@ -113,7 +115,7 @@ public enum BasketCalculator {
             roundingMode: taxConfig.roundingMode
         )
 
-        let grandTotal = (subtotal - discountTotal) + taxTotal
+        let grandTotal = saturatingAdd(subtotal - discountTotal, taxTotal)
         let cashTotal = roundForCash(
             amountMinor: grandTotal,
             incrementMinor: taxConfig.cashRoundingIncrementMinor
@@ -129,27 +131,28 @@ public enum BasketCalculator {
         )
     }
 
+    /// Computes tax in minor units using full-width 128-bit intermediate multiplication
+    /// so large basket subtotals never overflow `Int64`.
     public static func computeTaxMinor(
         taxableMinor: Int64,
         rateBasisPoints: Int64,
         roundingMode: TaxRoundingMode
     ) -> Int64 {
         guard taxableMinor > 0, rateBasisPoints > 0 else { return 0 }
-        let numerator = taxableMinor * rateBasisPoints
-        let quotient = numerator / basisPointsScale
-        let remainder = numerator % basisPointsScale
+        let fullProduct = taxableMinor.multipliedFullWidth(by: rateBasisPoints)
+        let (quotient, remainder) = basisPointsScale.dividingFullWidth(fullProduct)
         let half = basisPointsScale / 2
 
         switch roundingMode {
         case .halfUp:
-            return remainder >= half ? quotient + 1 : quotient
+            return remainder >= half ? saturatingAdd(quotient, 1) : quotient
         case .halfEven:
             if remainder > half {
-                return quotient + 1
+                return saturatingAdd(quotient, 1)
             } else if remainder < half {
                 return quotient
             } else {
-                return (quotient % 2 == 0) ? quotient : quotient + 1
+                return (quotient % 2 == 0) ? quotient : saturatingAdd(quotient, 1)
             }
         }
     }
@@ -157,10 +160,21 @@ public enum BasketCalculator {
     public static func roundForCash(amountMinor: Int64, incrementMinor: Int64) -> Int64 {
         guard incrementMinor > 1, amountMinor > 0 else { return amountMinor }
         let remainder = amountMinor % incrementMinor
-        if remainder * 2 >= incrementMinor {
-            return amountMinor + (incrementMinor - remainder)
+        let distanceToNext = incrementMinor - remainder
+        if remainder >= distanceToNext {
+            return saturatingAdd(amountMinor, distanceToNext)
         } else {
             return amountMinor - remainder
         }
+    }
+
+    private static func saturatingAdd(_ lhs: Int64, _ rhs: Int64) -> Int64 {
+        let (result, overflow) = lhs.addingReportingOverflow(rhs)
+        return overflow ? Int64.max : result
+    }
+
+    private static func saturatingMultiply(_ lhs: Int64, _ rhs: Int64) -> Int64 {
+        let (result, overflow) = lhs.multipliedReportingOverflow(by: rhs)
+        return overflow ? Int64.max : result
     }
 }

@@ -19,9 +19,12 @@ public protocol ScannerSource: Sendable {
 
 /// Parses chunked USB/Bluetooth HID keyboard-wedge barcode input framed by CR/LF.
 public struct HIDWedgeStreamParser: Sendable {
+    private let maxBufferLength: Int
     private var buffer: String = ""
 
-    public init() {}
+    public init(maxBufferLength: Int = 4096) {
+        self.maxBufferLength = max(64, maxBufferLength)
+    }
 
     public mutating func feed(_ chunk: String) -> [String] {
         guard !chunk.isEmpty else { return [] }
@@ -36,6 +39,9 @@ public struct HIDWedgeStreamParser: Sendable {
                 completed.append(token)
             }
         }
+        if buffer.count > maxBufferLength {
+            buffer.removeAll(keepingCapacity: false)
+        }
         return completed
     }
 
@@ -46,6 +52,8 @@ public struct HIDWedgeStreamParser: Sendable {
 
 /// Thread-safe duplicate-scan burst suppressor using per-barcode cooldown windows.
 public final class ScanBurstDebouncer: @unchecked Sendable {
+    private static let maxTrackedBarcodes = 1024
+
     private let cooldownMs: Int64
     private let lock = NSLock()
     private var lastAcceptedByBarcode: [String: Int64] = [:]
@@ -55,36 +63,50 @@ public final class ScanBurstDebouncer: @unchecked Sendable {
     }
 
     public func shouldAccept(barcode: String, timestampMs: Int64) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-
-        if let previous = lastAcceptedByBarcode[barcode], (timestampMs - previous) < cooldownMs {
-            return false
+        lock.withLock {
+            if let previous = lastAcceptedByBarcode[barcode] {
+                let (delta, overflow) = timestampMs.subtractingReportingOverflow(previous)
+                if !overflow && delta >= 0 && delta < cooldownMs {
+                    return false
+                }
+            }
+            if lastAcceptedByBarcode.count >= Self.maxTrackedBarcodes {
+                pruneExpiredLocked(nowMs: timestampMs)
+            }
+            lastAcceptedByBarcode[barcode] = timestampMs
+            return true
         }
-        lastAcceptedByBarcode[barcode] = timestampMs
-        return true
     }
 
     public func reset() {
-        lock.lock()
-        defer { lock.unlock() }
-        lastAcceptedByBarcode.removeAll()
+        lock.withLock {
+            lastAcceptedByBarcode.removeAll()
+        }
+    }
+
+    private func pruneExpiredLocked(nowMs: Int64) {
+        lastAcceptedByBarcode = lastAcceptedByBarcode.filter { _, ts in
+            let (delta, overflow) = nowMs.subtractingReportingOverflow(ts)
+            return !overflow && delta >= 0 && delta < cooldownMs
+        }
     }
 }
 
 /// In-memory simulated scanner source for local testing, demos, and SwiftUI previews.
-public final class SimulatedScannerSource: ScannerSource, @unchecked Sendable {
+public final class SimulatedScannerSource: ScannerSource, Sendable {
     public let scans: AsyncStream<ScanEvent>
     private let continuation: AsyncStream<ScanEvent>.Continuation
     private let debouncer: ScanBurstDebouncer
 
     public init(cooldownMs: Int64 = 750) {
         self.debouncer = ScanBurstDebouncer(cooldownMs: cooldownMs)
-        var captured: AsyncStream<ScanEvent>.Continuation!
-        self.scans = AsyncStream<ScanEvent> { continuation in
-            captured = continuation
-        }
-        self.continuation = captured
+        let (stream, continuation) = AsyncStream<ScanEvent>.makeStream(bufferingPolicy: .bufferingNewest(64))
+        self.scans = stream
+        self.continuation = continuation
+    }
+
+    deinit {
+        continuation.finish()
     }
 
     @discardableResult

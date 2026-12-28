@@ -57,7 +57,7 @@ public struct ScannedProduct: Sendable, Codable, Equatable {
     ) {
         self.sku = sku
         self.name = name
-        self.unitPriceMinor = unitPriceMinor
+        self.unitPriceMinor = max(0, unitPriceMinor)
         self.taxable = taxable
         self.ageRestricted = ageRestricted
         self.requiresWeightCheck = requiresWeightCheck
@@ -81,12 +81,12 @@ public struct ApprovedTender: Sendable, Codable, Equatable {
         self.attemptId = attemptId
         self.idempotencyKey = idempotencyKey
         self.tenderKind = tenderKind
-        self.approvedMinor = approvedMinor
+        self.approvedMinor = max(0, approvedMinor)
         self.authCode = authCode
     }
 }
 
-public struct KioskState: Sendable, Equatable {
+public struct KioskState: Sendable, Codable, Equatable {
     public let kind: KioskStateKind
     public let basketId: String?
     public let items: [BasketLineItem]
@@ -102,14 +102,17 @@ public struct KioskState: Sendable, Equatable {
     public let receiptNumber: String?
 
     public var authorizedMinor: Int64 {
-        tenders.reduce(0) { $0 + $1.approvedMinor }
+        tenders.reduce(Int64(0)) { acc, tender in
+            let (sum, overflow) = acc.addingReportingOverflow(tender.approvedMinor)
+            return overflow ? Int64.max : sum
+        }
     }
 
     public var remainingMinor: Int64? {
         switch kind {
         case .tendering, .terminalAuthorizing, .outboxReconciling, .faultRecovery:
             return max(0, totals.grandTotalMinor - authorizedMinor)
-        default:
+        case .idle, .scanning, .interventionRequired, .completed:
             return nil
         }
     }
@@ -181,7 +184,7 @@ public enum KioskEffect: Sendable, Equatable {
     case persistOfflineBasket(basketId: String)
     case requestAttendant(reason: InterventionReason)
     case dispatchTerminalAuthorization(attemptId: String, idempotencyKey: String, amountMinor: Int64)
-    case enqueueOutboxTransaction(basketId: String, idempotencyKey: String, totalPaidMinor: Int64)
+    case enqueueOutboxTransaction(basketId: String, idempotencyKey: String, totalPaidMinor: Int64, authCodes: [String])
     case requestVoidRecovery(attemptId: String, idempotencyKey: String)
     case scanIgnored(sku: String)
     case duplicateSubmissionBlocked(attemptId: String)
@@ -204,10 +207,12 @@ public enum KioskEffect: Sendable, Equatable {
 }
 
 public struct KioskTransition: Sendable, Equatable {
+    public let sequence: UInt64
     public let state: KioskState
     public let effects: [KioskEffect]
 
-    public init(state: KioskState, effects: [KioskEffect]) {
+    public init(sequence: UInt64 = 0, state: KioskState, effects: [KioskEffect]) {
+        self.sequence = sequence
         self.state = state
         self.effects = effects
     }
@@ -222,299 +227,260 @@ public enum KioskStateReducer {
     ) -> KioskTransition {
         switch event {
         case let .startSession(basketId):
-            guard state.kind == .idle || state.kind == .completed else {
-                return KioskTransition(state: state, effects: [.transitionRejected(reason: "Session already active")])
-            }
-            let next = KioskState(
-                kind: .scanning,
-                basketId: basketId,
-                items: [],
-                totals: .zero,
-                pendingIntervention: nil,
-                tenders: [],
-                activeAttemptId: nil,
-                activeIdempotencyKey: nil,
-                activeTenderKind: nil,
-                activeRequestedMinor: nil,
-                lastFault: nil,
-                failedAttemptId: nil,
-                receiptNumber: nil
-            )
-            return KioskTransition(state: next, effects: [.persistOfflineBasket(basketId: basketId)])
-
+            return reduceStartSession(state: state, basketId: basketId)
         case let .scanItem(product):
-            guard state.kind == .scanning else {
-                return KioskTransition(state: state, effects: [.scanIgnored(sku: product.sku)])
-            }
-            var updatedItems = state.items
-            updatedItems.append(
-                BasketLineItem(
-                    sku: product.sku,
-                    name: product.name,
-                    unitPriceMinor: product.unitPriceMinor,
-                    quantity: 1,
-                    discountMinor: 0,
-                    taxable: product.taxable
-                )
-            )
-            let totals = BasketCalculator.calculate(items: updatedItems, taxConfig: taxConfig)
-            let intervention: InterventionReason? = product.ageRestricted
-                ? .ageVerification
-                : (product.requiresWeightCheck ? .weightMismatch : nil)
-
-            let nextKind: KioskStateKind = intervention != nil ? .interventionRequired : .scanning
-            var effects: [KioskEffect] = []
-            if let basketId = state.basketId {
-                effects.append(.persistOfflineBasket(basketId: basketId))
-            }
-            if let intervention {
-                effects.append(.requestAttendant(reason: intervention))
-            }
-            let next = KioskState(
-                kind: nextKind,
-                basketId: state.basketId,
-                items: updatedItems,
-                totals: totals,
-                pendingIntervention: intervention,
-                tenders: state.tenders,
-                activeAttemptId: nil,
-                activeIdempotencyKey: nil,
-                activeTenderKind: nil,
-                activeRequestedMinor: nil,
-                lastFault: nil,
-                failedAttemptId: nil,
-                receiptNumber: nil
-            )
-            return KioskTransition(state: next, effects: effects)
-
+            return reduceScanItem(state: state, product: product, taxConfig: taxConfig)
         case .attendantApprove:
-            guard state.kind == .interventionRequired else {
-                return KioskTransition(state: state, effects: [.transitionRejected(reason: "No intervention pending")])
-            }
-            let next = KioskState(
-                kind: .scanning,
-                basketId: state.basketId,
-                items: state.items,
-                totals: state.totals,
-                pendingIntervention: nil,
-                tenders: state.tenders,
-                activeAttemptId: nil,
-                activeIdempotencyKey: nil,
-                activeTenderKind: nil,
-                activeRequestedMinor: nil,
-                lastFault: nil,
-                failedAttemptId: nil,
-                receiptNumber: nil
-            )
-            return KioskTransition(state: next, effects: [])
-
+            return reduceAttendantApprove(state: state)
         case .attendantReject:
-            guard state.kind == .interventionRequired else {
-                return KioskTransition(state: state, effects: [.transitionRejected(reason: "No intervention pending")])
-            }
-            var trimmed = state.items
-            if !trimmed.isEmpty {
-                trimmed.removeLast()
-            }
-            let totals = BasketCalculator.calculate(items: trimmed, taxConfig: taxConfig)
-            let next = KioskState(
-                kind: .scanning,
-                basketId: state.basketId,
-                items: trimmed,
-                totals: totals,
-                pendingIntervention: nil,
-                tenders: state.tenders,
-                activeAttemptId: nil,
-                activeIdempotencyKey: nil,
-                activeTenderKind: nil,
-                activeRequestedMinor: nil,
-                lastFault: nil,
-                failedAttemptId: nil,
-                receiptNumber: nil
-            )
-            return KioskTransition(state: next, effects: [])
-
+            return reduceAttendantReject(state: state, taxConfig: taxConfig)
         case .proceedToTender:
-            guard state.kind == .scanning, !state.items.isEmpty else {
-                return KioskTransition(state: state, effects: [.transitionRejected(reason: "Cannot tender from \(state.kind.rawValue)")])
-            }
-            let next = KioskState(
-                kind: .tendering,
-                basketId: state.basketId,
-                items: state.items,
-                totals: state.totals,
-                pendingIntervention: nil,
-                tenders: state.tenders,
-                activeAttemptId: nil,
-                activeIdempotencyKey: nil,
-                activeTenderKind: nil,
-                activeRequestedMinor: nil,
-                lastFault: nil,
-                failedAttemptId: nil,
-                receiptNumber: nil
-            )
-            return KioskTransition(state: next, effects: [])
-
+            return reduceProceedToTender(state: state)
         case let .beginPayment(attemptId, idempotencyKey, amountMinor, tenderKind):
-            if state.kind == .terminalAuthorizing {
-                return KioskTransition(state: state, effects: [.duplicateSubmissionBlocked(attemptId: attemptId)])
-            }
-            guard state.kind == .tendering, amountMinor > 0 else {
-                return KioskTransition(state: state, effects: [.transitionRejected(reason: "Not in tendering state")])
-            }
-            let next = KioskState(
-                kind: .terminalAuthorizing,
-                basketId: state.basketId,
-                items: state.items,
-                totals: state.totals,
-                pendingIntervention: nil,
-                tenders: state.tenders,
-                activeAttemptId: attemptId,
-                activeIdempotencyKey: idempotencyKey,
-                activeTenderKind: tenderKind,
-                activeRequestedMinor: amountMinor,
-                lastFault: nil,
-                failedAttemptId: nil,
-                receiptNumber: nil
+            return reduceBeginPayment(
+                state: state,
+                attemptId: attemptId,
+                idempotencyKey: idempotencyKey,
+                amountMinor: amountMinor,
+                tenderKind: tenderKind
             )
-            return KioskTransition(
-                state: next,
-                effects: [.dispatchTerminalAuthorization(attemptId: attemptId, idempotencyKey: idempotencyKey, amountMinor: amountMinor)]
-            )
-
-        case let .terminalApproved(attemptId, approvedMinor, authCode):
-            guard state.kind == .terminalAuthorizing, state.activeAttemptId == attemptId else {
-                return KioskTransition(state: state, effects: [.staleTerminalCallbackIgnored(attemptId: attemptId)])
-            }
-            return applyApproval(
+        case let .terminalApproved(attemptId, approvedMinor, authCode),
+             let .terminalPartialApproval(attemptId, approvedMinor, authCode):
+            return reduceTerminalApproval(
                 state: state,
                 attemptId: attemptId,
                 approvedMinor: approvedMinor,
                 authCode: authCode
             )
-
-        case let .terminalPartialApproval(attemptId, approvedMinor, authCode):
-            guard state.kind == .terminalAuthorizing, state.activeAttemptId == attemptId else {
-                return KioskTransition(state: state, effects: [.staleTerminalCallbackIgnored(attemptId: attemptId)])
-            }
-            return applyApproval(
-                state: state,
-                attemptId: attemptId,
-                approvedMinor: approvedMinor,
-                authCode: authCode
-            )
-
         case let .terminalFault(attemptId, faultKind):
-            guard state.kind == .terminalAuthorizing, state.activeAttemptId == attemptId else {
-                return KioskTransition(state: state, effects: [.staleTerminalCallbackIgnored(attemptId: attemptId)])
-            }
-            let key = state.activeIdempotencyKey ?? attemptId
-            let next = KioskState(
-                kind: .faultRecovery,
-                basketId: state.basketId,
-                items: state.items,
-                totals: state.totals,
-                pendingIntervention: nil,
-                tenders: state.tenders,
-                activeAttemptId: nil,
-                activeIdempotencyKey: key,
-                activeTenderKind: state.activeTenderKind,
-                activeRequestedMinor: nil,
-                lastFault: faultKind,
-                failedAttemptId: attemptId,
-                receiptNumber: nil
-            )
-            let effects: [KioskEffect] = faultKind.requiresVoidCheck
-                ? [.requestVoidRecovery(attemptId: attemptId, idempotencyKey: key)]
-                : []
-            return KioskTransition(state: next, effects: effects)
-
+            return reduceTerminalFault(state: state, attemptId: attemptId, faultKind: faultKind)
         case .retryTender:
-            guard state.kind == .faultRecovery else {
-                return KioskTransition(state: state, effects: [.transitionRejected(reason: "Not in faultRecovery")])
-            }
-            let next = KioskState(
-                kind: .tendering,
-                basketId: state.basketId,
-                items: state.items,
-                totals: state.totals,
-                pendingIntervention: nil,
-                tenders: state.tenders,
-                activeAttemptId: nil,
-                activeIdempotencyKey: nil,
-                activeTenderKind: nil,
-                activeRequestedMinor: nil,
-                lastFault: nil,
-                failedAttemptId: nil,
-                receiptNumber: nil
-            )
-            return KioskTransition(state: next, effects: [])
-
+            return reduceRetryTender(state: state)
         case let .voidRecoveryCompleted(attemptId):
-            guard state.kind == .faultRecovery, state.failedAttemptId == attemptId else {
-                return KioskTransition(state: state, effects: [.staleTerminalCallbackIgnored(attemptId: attemptId)])
-            }
-            let next = KioskState(
-                kind: .tendering,
-                basketId: state.basketId,
-                items: state.items,
-                totals: state.totals,
-                pendingIntervention: nil,
-                tenders: state.tenders,
-                activeAttemptId: nil,
-                activeIdempotencyKey: nil,
-                activeTenderKind: nil,
-                activeRequestedMinor: nil,
-                lastFault: nil,
-                failedAttemptId: nil,
-                receiptNumber: nil
-            )
-            return KioskTransition(state: next, effects: [])
-
+            return reduceVoidRecoveryCompleted(state: state, attemptId: attemptId)
         case let .outboxReconciled(receiptNumber):
-            guard state.kind == .outboxReconciling else {
-                return KioskTransition(state: state, effects: [.transitionRejected(reason: "Not in outboxReconciling")])
-            }
-            let next = KioskState(
-                kind: .completed,
-                basketId: state.basketId,
-                items: state.items,
-                totals: state.totals,
-                pendingIntervention: nil,
-                tenders: state.tenders,
-                activeAttemptId: nil,
-                activeIdempotencyKey: nil,
-                activeTenderKind: nil,
-                activeRequestedMinor: nil,
-                lastFault: nil,
-                failedAttemptId: nil,
-                receiptNumber: receiptNumber
-            )
-            return KioskTransition(state: next, effects: [])
-
+            return reduceOutboxReconciled(state: state, receiptNumber: receiptNumber)
         case .resetToIdle:
-            guard state.kind != .terminalAuthorizing else {
-                return KioskTransition(state: state, effects: [.transitionRejected(reason: "Cannot reset while terminal authorizing")])
-            }
-            return KioskTransition(state: .idle, effects: [])
+            return reduceResetToIdle(state: state)
         }
     }
 
-    private static func applyApproval(
+    private static func reduceStartSession(state: KioskState, basketId: String) -> KioskTransition {
+        let trimmedId = basketId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedId.isEmpty else {
+            return KioskTransition(state: state, effects: [.transitionRejected(reason: "Blank basketId")])
+        }
+        guard state.kind == .idle || state.kind == .completed else {
+            return KioskTransition(state: state, effects: [.transitionRejected(reason: "Session already active")])
+        }
+        let next = KioskState(
+            kind: .scanning,
+            basketId: trimmedId,
+            items: [],
+            totals: .zero,
+            pendingIntervention: nil,
+            tenders: [],
+            activeAttemptId: nil,
+            activeIdempotencyKey: nil,
+            activeTenderKind: nil,
+            activeRequestedMinor: nil,
+            lastFault: nil,
+            failedAttemptId: nil,
+            receiptNumber: nil
+        )
+        return KioskTransition(state: next, effects: [.persistOfflineBasket(basketId: trimmedId)])
+    }
+
+    private static func reduceScanItem(
+        state: KioskState,
+        product: ScannedProduct,
+        taxConfig: TaxConfiguration
+    ) -> KioskTransition {
+        guard state.kind == .scanning else {
+            return KioskTransition(state: state, effects: [.scanIgnored(sku: product.sku)])
+        }
+        var updatedItems = state.items
+        updatedItems.append(
+            BasketLineItem(
+                sku: product.sku,
+                name: product.name,
+                unitPriceMinor: product.unitPriceMinor,
+                quantity: 1,
+                discountMinor: 0,
+                taxable: product.taxable
+            )
+        )
+        let totals = BasketCalculator.calculate(items: updatedItems, taxConfig: taxConfig)
+        let intervention: InterventionReason? = product.ageRestricted
+            ? .ageVerification
+            : (product.requiresWeightCheck ? .weightMismatch : nil)
+
+        var effects: [KioskEffect] = []
+        if let basketId = state.basketId {
+            effects.append(.persistOfflineBasket(basketId: basketId))
+        }
+        if let intervention {
+            effects.append(.requestAttendant(reason: intervention))
+        }
+        let next = KioskState(
+            kind: intervention != nil ? .interventionRequired : .scanning,
+            basketId: state.basketId,
+            items: updatedItems,
+            totals: totals,
+            pendingIntervention: intervention,
+            tenders: state.tenders,
+            activeAttemptId: nil,
+            activeIdempotencyKey: nil,
+            activeTenderKind: nil,
+            activeRequestedMinor: nil,
+            lastFault: nil,
+            failedAttemptId: nil,
+            receiptNumber: nil
+        )
+        return KioskTransition(state: next, effects: effects)
+    }
+
+    private static func reduceAttendantApprove(state: KioskState) -> KioskTransition {
+        guard state.kind == .interventionRequired else {
+            return KioskTransition(state: state, effects: [.transitionRejected(reason: "No intervention pending")])
+        }
+        let next = KioskState(
+            kind: .scanning,
+            basketId: state.basketId,
+            items: state.items,
+            totals: state.totals,
+            pendingIntervention: nil,
+            tenders: state.tenders,
+            activeAttemptId: nil,
+            activeIdempotencyKey: nil,
+            activeTenderKind: nil,
+            activeRequestedMinor: nil,
+            lastFault: nil,
+            failedAttemptId: nil,
+            receiptNumber: nil
+        )
+        return KioskTransition(state: next, effects: [])
+    }
+
+    private static func reduceAttendantReject(
+        state: KioskState,
+        taxConfig: TaxConfiguration
+    ) -> KioskTransition {
+        guard state.kind == .interventionRequired else {
+            return KioskTransition(state: state, effects: [.transitionRejected(reason: "No intervention pending")])
+        }
+        var trimmed = state.items
+        if !trimmed.isEmpty {
+            trimmed.removeLast()
+        }
+        let totals = BasketCalculator.calculate(items: trimmed, taxConfig: taxConfig)
+        let next = KioskState(
+            kind: .scanning,
+            basketId: state.basketId,
+            items: trimmed,
+            totals: totals,
+            pendingIntervention: nil,
+            tenders: state.tenders,
+            activeAttemptId: nil,
+            activeIdempotencyKey: nil,
+            activeTenderKind: nil,
+            activeRequestedMinor: nil,
+            lastFault: nil,
+            failedAttemptId: nil,
+            receiptNumber: nil
+        )
+        return KioskTransition(state: next, effects: [])
+    }
+
+    private static func reduceProceedToTender(state: KioskState) -> KioskTransition {
+        guard state.kind == .scanning, !state.items.isEmpty else {
+            return KioskTransition(state: state, effects: [.transitionRejected(reason: "Cannot tender from \(state.kind.rawValue)")])
+        }
+        let next = KioskState(
+            kind: .tendering,
+            basketId: state.basketId,
+            items: state.items,
+            totals: state.totals,
+            pendingIntervention: nil,
+            tenders: state.tenders,
+            activeAttemptId: nil,
+            activeIdempotencyKey: nil,
+            activeTenderKind: nil,
+            activeRequestedMinor: nil,
+            lastFault: nil,
+            failedAttemptId: nil,
+            receiptNumber: nil
+        )
+        return KioskTransition(state: next, effects: [])
+    }
+
+    private static func reduceBeginPayment(
+        state: KioskState,
+        attemptId: String,
+        idempotencyKey: String,
+        amountMinor: Int64,
+        tenderKind: TenderKind
+    ) -> KioskTransition {
+        if state.kind == .terminalAuthorizing {
+            return KioskTransition(state: state, effects: [.duplicateSubmissionBlocked(attemptId: attemptId)])
+        }
+        guard state.kind == .tendering,
+              let remaining = state.remainingMinor,
+              amountMinor > 0,
+              amountMinor <= remaining,
+              !attemptId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !idempotencyKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else {
+            return KioskTransition(state: state, effects: [.transitionRejected(reason: "Invalid tender request")])
+        }
+        if state.tenders.contains(where: { $0.attemptId == attemptId || $0.idempotencyKey == idempotencyKey }) {
+            return KioskTransition(state: state, effects: [.duplicateSubmissionBlocked(attemptId: attemptId)])
+        }
+        let next = KioskState(
+            kind: .terminalAuthorizing,
+            basketId: state.basketId,
+            items: state.items,
+            totals: state.totals,
+            pendingIntervention: nil,
+            tenders: state.tenders,
+            activeAttemptId: attemptId,
+            activeIdempotencyKey: idempotencyKey,
+            activeTenderKind: tenderKind,
+            activeRequestedMinor: amountMinor,
+            lastFault: nil,
+            failedAttemptId: nil,
+            receiptNumber: nil
+        )
+        return KioskTransition(
+            state: next,
+            effects: [.dispatchTerminalAuthorization(attemptId: attemptId, idempotencyKey: idempotencyKey, amountMinor: amountMinor)]
+        )
+    }
+
+    private static func reduceTerminalApproval(
         state: KioskState,
         attemptId: String,
         approvedMinor: Int64,
         authCode: String
     ) -> KioskTransition {
+        guard state.kind == .terminalAuthorizing, state.activeAttemptId == attemptId else {
+            return KioskTransition(state: state, effects: [.staleTerminalCallbackIgnored(attemptId: attemptId)])
+        }
+        guard approvedMinor > 0, !authCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return KioskTransition(state: state, effects: [.transitionRejected(reason: "Invalid approval payload")])
+        }
         let tender = ApprovedTender(
             attemptId: attemptId,
             idempotencyKey: state.activeIdempotencyKey ?? attemptId,
             tenderKind: state.activeTenderKind ?? .card,
-            approvedMinor: max(0, approvedMinor),
+            approvedMinor: approvedMinor,
             authCode: authCode
         )
         let updatedTenders = state.tenders + [tender]
-        let totalAuthorized = updatedTenders.reduce(0) { $0 + $1.approvedMinor }
+        let totalAuthorized = updatedTenders.reduce(Int64(0)) { acc, item in
+            let (sum, overflow) = acc.addingReportingOverflow(item.approvedMinor)
+            return overflow ? Int64.max : sum
+        }
         let remaining = max(0, state.totals.grandTotalMinor - totalAuthorized)
 
         if remaining == 0 {
@@ -538,7 +504,8 @@ public enum KioskStateReducer {
                 .enqueueOutboxTransaction(
                     basketId: state.basketId ?? "",
                     idempotencyKey: key,
-                    totalPaidMinor: totalAuthorized
+                    totalPaidMinor: totalAuthorized,
+                    authCodes: updatedTenders.map(\.authCode)
                 )
             ]
             return KioskTransition(state: next, effects: effects)
@@ -561,12 +528,123 @@ public enum KioskStateReducer {
             return KioskTransition(state: next, effects: [])
         }
     }
+
+    private static func reduceTerminalFault(
+        state: KioskState,
+        attemptId: String,
+        faultKind: TerminalFaultKind
+    ) -> KioskTransition {
+        guard state.kind == .terminalAuthorizing, state.activeAttemptId == attemptId else {
+            return KioskTransition(state: state, effects: [.staleTerminalCallbackIgnored(attemptId: attemptId)])
+        }
+        let key = state.activeIdempotencyKey ?? attemptId
+        let next = KioskState(
+            kind: .faultRecovery,
+            basketId: state.basketId,
+            items: state.items,
+            totals: state.totals,
+            pendingIntervention: nil,
+            tenders: state.tenders,
+            activeAttemptId: nil,
+            activeIdempotencyKey: key,
+            activeTenderKind: state.activeTenderKind,
+            activeRequestedMinor: nil,
+            lastFault: faultKind,
+            failedAttemptId: attemptId,
+            receiptNumber: nil
+        )
+        let effects: [KioskEffect] = faultKind.requiresVoidCheck
+            ? [.requestVoidRecovery(attemptId: attemptId, idempotencyKey: key)]
+            : []
+        return KioskTransition(state: next, effects: effects)
+    }
+
+    private static func reduceRetryTender(state: KioskState) -> KioskTransition {
+        guard state.kind == .faultRecovery else {
+            return KioskTransition(state: state, effects: [.transitionRejected(reason: "Not in faultRecovery")])
+        }
+        let next = KioskState(
+            kind: .tendering,
+            basketId: state.basketId,
+            items: state.items,
+            totals: state.totals,
+            pendingIntervention: nil,
+            tenders: state.tenders,
+            activeAttemptId: nil,
+            activeIdempotencyKey: nil,
+            activeTenderKind: nil,
+            activeRequestedMinor: nil,
+            lastFault: nil,
+            failedAttemptId: nil,
+            receiptNumber: nil
+        )
+        return KioskTransition(state: next, effects: [])
+    }
+
+    private static func reduceVoidRecoveryCompleted(state: KioskState, attemptId: String) -> KioskTransition {
+        guard state.kind == .faultRecovery, state.failedAttemptId == attemptId else {
+            return KioskTransition(state: state, effects: [.staleTerminalCallbackIgnored(attemptId: attemptId)])
+        }
+        let next = KioskState(
+            kind: .tendering,
+            basketId: state.basketId,
+            items: state.items,
+            totals: state.totals,
+            pendingIntervention: nil,
+            tenders: state.tenders,
+            activeAttemptId: nil,
+            activeIdempotencyKey: nil,
+            activeTenderKind: nil,
+            activeRequestedMinor: nil,
+            lastFault: nil,
+            failedAttemptId: nil,
+            receiptNumber: nil
+        )
+        return KioskTransition(state: next, effects: [])
+    }
+
+    private static func reduceOutboxReconciled(state: KioskState, receiptNumber: String) -> KioskTransition {
+        let trimmedReceipt = receiptNumber.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard state.kind == .outboxReconciling, !trimmedReceipt.isEmpty else {
+            return KioskTransition(state: state, effects: [.transitionRejected(reason: "Cannot reconcile outbox")])
+        }
+        let next = KioskState(
+            kind: .completed,
+            basketId: state.basketId,
+            items: state.items,
+            totals: state.totals,
+            pendingIntervention: nil,
+            tenders: state.tenders,
+            activeAttemptId: nil,
+            activeIdempotencyKey: nil,
+            activeTenderKind: nil,
+            activeRequestedMinor: nil,
+            lastFault: nil,
+            failedAttemptId: nil,
+            receiptNumber: trimmedReceipt
+        )
+        return KioskTransition(state: next, effects: [])
+    }
+
+    private static func reduceResetToIdle(state: KioskState) -> KioskTransition {
+        if state.kind == .terminalAuthorizing || state.kind == .outboxReconciling {
+            return KioskTransition(state: state, effects: [.transitionRejected(reason: "Cannot reset during \(state.kind.rawValue)")])
+        }
+        if state.kind != .completed && !state.tenders.isEmpty {
+            return KioskTransition(state: state, effects: [.transitionRejected(reason: "Cannot reset with unvoided tenders")])
+        }
+        if state.lastFault?.requiresVoidCheck == true {
+            return KioskTransition(state: state, effects: [.transitionRejected(reason: "Void recovery required before reset")])
+        }
+        return KioskTransition(state: .idle, effects: [])
+    }
 }
 
 /// Swift 6 actor providing serialized, data-race-free checkout state transitions.
 public actor KioskCheckoutEngine {
     private let taxConfig: TaxConfiguration
     public private(set) var currentState: KioskState
+    private var sequenceNumber: UInt64 = 0
     private var continuations: [UUID: AsyncStream<KioskTransition>.Continuation] = [:]
 
     public init(
@@ -577,12 +655,24 @@ public actor KioskCheckoutEngine {
         self.currentState = initialState
     }
 
+    deinit {
+        for continuation in continuations.values {
+            continuation.finish()
+        }
+    }
+
     @discardableResult
     public func send(_ event: KioskEvent) -> KioskTransition {
-        let transition = KioskStateReducer.reduce(
+        let reduced = KioskStateReducer.reduce(
             state: currentState,
             event: event,
             taxConfig: taxConfig
+        )
+        sequenceNumber &+= 1
+        let transition = KioskTransition(
+            sequence: sequenceNumber,
+            state: reduced.state,
+            effects: reduced.effects
         )
         currentState = transition.state
         for continuation in continuations.values {
@@ -591,14 +681,16 @@ public actor KioskCheckoutEngine {
         return transition
     }
 
-    public func transitions() -> AsyncStream<KioskTransition> {
+    public func transitions(bufferingNewest maxBuffered: Int = 64) -> AsyncStream<KioskTransition> {
         let id = UUID()
-        return AsyncStream { continuation in
-            self.continuations[id] = continuation
-            continuation.onTermination = { [weak self] _ in
-                Task { await self?.removeContinuation(id: id) }
-            }
+        let (stream, continuation) = AsyncStream<KioskTransition>.makeStream(
+            bufferingPolicy: .bufferingNewest(max(1, maxBuffered))
+        )
+        continuations[id] = continuation
+        continuation.onTermination = { [weak self] _ in
+            Task { await self?.removeContinuation(id: id) }
         }
+        return stream
     }
 
     private func removeContinuation(id: UUID) {
