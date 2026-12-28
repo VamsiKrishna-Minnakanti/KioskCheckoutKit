@@ -141,8 +141,8 @@ cd android
 
 ## Roadmap (`v0.1.0` -> `v1.0.0`)
 
-- **`v0.1.0` (Current):** Deterministic state machine, shared JSON conformance suite, HID wedge + DataWedge BroadcastReceiver adapters, fault-injecting payment simulator, minor-unit basket/tax/cash-rounding engine, crash-safe idempotent outbox.
-- **`v0.2.0`:** Room / SQLite & SwiftData persistent outbox backends, WorkManager / `BGProcessingTask` reconciliation workers.
+- **`v0.1.0` (Released):** Deterministic state machine, shared JSON conformance suite, HID wedge + DataWedge BroadcastReceiver adapters, fault-injecting payment simulator, minor-unit basket/tax/cash-rounding engine, crash-safe idempotent outbox.
+- **`v0.2.0` (Current):** Shared reconciliation conformance vectors (`spec/reconciliation-vectors.json`), `OutboxReconciler` with exponential backoff & poison-pill dead-letter quarantine, normalized WAL-mode SQLite outbox stores (`SQLite3` in Swift, `AndroidSQLiteOutboxStore` on Android), `WorkManager` `OutboxReconciliationWorker`, and iOS `BGProcessingTask` `BackgroundReconciliationScheduler`.
 - **`v0.3.0`:** Jetpack Compose & SwiftUI reference kiosk demo apps with live fault-injection debug drawer.
 - **`v1.0.0`:** Production telemetry hooks, structured audit-log export, and published Maven Central + Swift Package Registry releases.
 
