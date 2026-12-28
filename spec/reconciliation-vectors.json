@@ -1,0 +1,97 @@
+{
+  "schemaVersion": "1.0.0",
+  "description": "Shared cross-platform deterministic outbox reconciliation, exponential backoff, and dead-letter quarantine conformance vectors (Swift 6 + Kotlin).",
+  "vectors": [
+    {
+      "id": "immediate_acceptance",
+      "policy": { "baseDelayMs": 1000, "maxDelayMs": 16000, "maxAttempts": 3 },
+      "steps": [
+        {
+          "nowEpochMs": 10000,
+          "transportOutcome": { "type": "accepted", "receiptNumber": "RCPT-2001" },
+          "expectedStatus": "reconciled",
+          "expectedAttemptCount": 1,
+          "expectedReceiptNumber": "RCPT-2001"
+        }
+      ]
+    },
+    {
+      "id": "idempotent_replay_already_reconciled",
+      "policy": { "baseDelayMs": 1000, "maxDelayMs": 16000, "maxAttempts": 3 },
+      "steps": [
+        {
+          "nowEpochMs": 10000,
+          "transportOutcome": { "type": "alreadyReconciled", "receiptNumber": "RCPT-EXISTING" },
+          "expectedStatus": "reconciled",
+          "expectedAttemptCount": 1,
+          "expectedReceiptNumber": "RCPT-EXISTING"
+        }
+      ]
+    },
+    {
+      "id": "transient_failures_backoff_then_recover",
+      "policy": { "baseDelayMs": 1000, "maxDelayMs": 8000, "maxAttempts": 4 },
+      "steps": [
+        {
+          "nowEpochMs": 10000,
+          "transportOutcome": { "type": "transientFailure", "reason": "HTTP 503" },
+          "expectedStatus": "pendingReconciliation",
+          "expectedAttemptCount": 1,
+          "expectedNextRetryAtEpochMs": 11000
+        },
+        {
+          "nowEpochMs": 11000,
+          "transportOutcome": { "type": "transientFailure", "reason": "Socket timeout" },
+          "expectedStatus": "pendingReconciliation",
+          "expectedAttemptCount": 2,
+          "expectedNextRetryAtEpochMs": 13000
+        },
+        {
+          "nowEpochMs": 13000,
+          "transportOutcome": { "type": "accepted", "receiptNumber": "RCPT-RECOVERED" },
+          "expectedStatus": "reconciled",
+          "expectedAttemptCount": 3,
+          "expectedReceiptNumber": "RCPT-RECOVERED"
+        }
+      ]
+    },
+    {
+      "id": "exhausted_retries_quarantined_to_dead_letter",
+      "policy": { "baseDelayMs": 1000, "maxDelayMs": 2500, "maxAttempts": 3 },
+      "steps": [
+        {
+          "nowEpochMs": 20000,
+          "transportOutcome": { "type": "transientFailure", "reason": "502 Bad Gateway" },
+          "expectedStatus": "pendingReconciliation",
+          "expectedAttemptCount": 1,
+          "expectedNextRetryAtEpochMs": 21000
+        },
+        {
+          "nowEpochMs": 21000,
+          "transportOutcome": { "type": "transientFailure", "reason": "502 Bad Gateway" },
+          "expectedStatus": "pendingReconciliation",
+          "expectedAttemptCount": 2,
+          "expectedNextRetryAtEpochMs": 23000
+        },
+        {
+          "nowEpochMs": 23000,
+          "transportOutcome": { "type": "transientFailure", "reason": "502 Bad Gateway" },
+          "expectedStatus": "deadLetter",
+          "expectedAttemptCount": 3
+        }
+      ]
+    },
+    {
+      "id": "permanent_4xx_rejection_immediate_dead_letter",
+      "policy": { "baseDelayMs": 1000, "maxDelayMs": 16000, "maxAttempts": 5 },
+      "steps": [
+        {
+          "nowEpochMs": 30000,
+          "transportOutcome": { "type": "permanentFailure", "reason": "HTTP 422 Invalid Schema" },
+          "expectedStatus": "deadLetter",
+          "expectedAttemptCount": 1
+        }
+      ]
+    }
+  ]
+}
