@@ -15,6 +15,7 @@ public struct OfflineBasketDraft: Sendable, Codable, Equatable {
 public enum OutboxStatus: String, Sendable, Codable, Equatable {
     case pendingReconciliation
     case reconciled
+    case deadLetter
 }
 
 public struct OutboxTransactionRecord: Sendable, Codable, Equatable {
@@ -26,6 +27,9 @@ public struct OutboxTransactionRecord: Sendable, Codable, Equatable {
     public let status: OutboxStatus
     public let receiptNumber: String?
     public let createdAtEpochMs: Int64
+    public let attemptCount: Int
+    public let nextRetryAtEpochMs: Int64
+    public let lastError: String?
 
     public init(
         transactionId: String,
@@ -35,7 +39,10 @@ public struct OutboxTransactionRecord: Sendable, Codable, Equatable {
         authCodes: [String],
         status: OutboxStatus = .pendingReconciliation,
         receiptNumber: String? = nil,
-        createdAtEpochMs: Int64
+        createdAtEpochMs: Int64,
+        attemptCount: Int = 0,
+        nextRetryAtEpochMs: Int64 = 0,
+        lastError: String? = nil
     ) {
         self.transactionId = transactionId
         self.idempotencyKey = idempotencyKey
@@ -45,6 +52,29 @@ public struct OutboxTransactionRecord: Sendable, Codable, Equatable {
         self.status = status
         self.receiptNumber = receiptNumber
         self.createdAtEpochMs = createdAtEpochMs
+        self.attemptCount = max(0, attemptCount)
+        self.nextRetryAtEpochMs = max(0, nextRetryAtEpochMs)
+        self.lastError = lastError
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case transactionId, idempotencyKey, basketId, totalPaidMinor, authCodes
+        case status, receiptNumber, createdAtEpochMs, attemptCount, nextRetryAtEpochMs, lastError
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.transactionId = try c.decode(String.self, forKey: .transactionId)
+        self.idempotencyKey = try c.decode(String.self, forKey: .idempotencyKey)
+        self.basketId = try c.decode(String.self, forKey: .basketId)
+        self.totalPaidMinor = try c.decode(Int64.self, forKey: .totalPaidMinor)
+        self.authCodes = try c.decode([String].self, forKey: .authCodes)
+        self.status = try c.decode(OutboxStatus.self, forKey: .status)
+        self.receiptNumber = try c.decodeIfPresent(String.self, forKey: .receiptNumber)
+        self.createdAtEpochMs = try c.decode(Int64.self, forKey: .createdAtEpochMs)
+        self.attemptCount = try c.decodeIfPresent(Int.self, forKey: .attemptCount) ?? 0
+        self.nextRetryAtEpochMs = try c.decodeIfPresent(Int64.self, forKey: .nextRetryAtEpochMs) ?? 0
+        self.lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
     }
 }
 
@@ -54,7 +84,7 @@ public struct OutboxSnapshot: Sendable, Codable, Equatable {
     public var transactions: [String: OutboxTransactionRecord]
 
     public init(
-        schemaVersion: Int = 1,
+        schemaVersion: Int = 2,
         baskets: [String: OfflineBasketDraft] = [:],
         transactions: [String: OutboxTransactionRecord] = [:]
     ) {
@@ -69,6 +99,7 @@ public enum OutboxError: Error, Sendable, Equatable {
     case invalidRecord(String)
     case idempotencyConflict(idempotencyKey: String)
     case transactionNotFound(idempotencyKey: String)
+    case storageFailure(String)
 }
 
 /// Atomic persistence contract preventing actor-reentrancy lost updates.
@@ -192,6 +223,11 @@ public actor IdempotentOutbox {
         }
     }
 
+    public func transaction(idempotencyKey: String) async throws -> OutboxTransactionRecord? {
+        let snapshot = try await store.read()
+        return snapshot.transactions[idempotencyKey]
+    }
+
     public func pendingTransactions() async throws -> [OutboxTransactionRecord] {
         let snapshot = try await store.read()
         return snapshot.transactions.values
@@ -199,7 +235,18 @@ public actor IdempotentOutbox {
             .sorted { $0.createdAtEpochMs < $1.createdAtEpochMs }
     }
 
-    public func markReconciled(idempotencyKey: String, receiptNumber: String) async throws {
+    public func deadLetterTransactions() async throws -> [OutboxTransactionRecord] {
+        let snapshot = try await store.read()
+        return snapshot.transactions.values
+            .filter { $0.status == .deadLetter }
+            .sorted { $0.createdAtEpochMs < $1.createdAtEpochMs }
+    }
+
+    public func markReconciled(
+        idempotencyKey: String,
+        receiptNumber: String,
+        incrementAttempt: Bool = false
+    ) async throws {
         let trimmedReceipt = receiptNumber.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedReceipt.isEmpty else {
             throw OutboxError.invalidRecord("receiptNumber must not be blank")
@@ -217,7 +264,58 @@ public actor IdempotentOutbox {
                 authCodes: existing.authCodes,
                 status: .reconciled,
                 receiptNumber: trimmedReceipt,
-                createdAtEpochMs: existing.createdAtEpochMs
+                createdAtEpochMs: existing.createdAtEpochMs,
+                attemptCount: incrementAttempt ? existing.attemptCount + 1 : existing.attemptCount,
+                nextRetryAtEpochMs: 0,
+                lastError: nil
+            )
+        }
+    }
+
+    public func recordTransientFailure(
+        idempotencyKey: String,
+        reason: String,
+        nextRetryAtEpochMs: Int64
+    ) async throws {
+        try await store.update { snapshot in
+            guard let existing = snapshot.transactions[idempotencyKey] else {
+                throw OutboxError.transactionNotFound(idempotencyKey: idempotencyKey)
+            }
+            guard existing.status == .pendingReconciliation else { return }
+            snapshot.transactions[idempotencyKey] = OutboxTransactionRecord(
+                transactionId: existing.transactionId,
+                idempotencyKey: existing.idempotencyKey,
+                basketId: existing.basketId,
+                totalPaidMinor: existing.totalPaidMinor,
+                authCodes: existing.authCodes,
+                status: .pendingReconciliation,
+                receiptNumber: existing.receiptNumber,
+                createdAtEpochMs: existing.createdAtEpochMs,
+                attemptCount: existing.attemptCount + 1,
+                nextRetryAtEpochMs: max(0, nextRetryAtEpochMs),
+                lastError: reason
+            )
+        }
+    }
+
+    public func markDeadLetter(idempotencyKey: String, reason: String) async throws {
+        try await store.update { snapshot in
+            guard let existing = snapshot.transactions[idempotencyKey] else {
+                throw OutboxError.transactionNotFound(idempotencyKey: idempotencyKey)
+            }
+            guard existing.status == .pendingReconciliation else { return }
+            snapshot.transactions[idempotencyKey] = OutboxTransactionRecord(
+                transactionId: existing.transactionId,
+                idempotencyKey: existing.idempotencyKey,
+                basketId: existing.basketId,
+                totalPaidMinor: existing.totalPaidMinor,
+                authCodes: existing.authCodes,
+                status: .deadLetter,
+                receiptNumber: existing.receiptNumber,
+                createdAtEpochMs: existing.createdAtEpochMs,
+                attemptCount: existing.attemptCount + 1,
+                nextRetryAtEpochMs: 0,
+                lastError: reason
             )
         }
     }
