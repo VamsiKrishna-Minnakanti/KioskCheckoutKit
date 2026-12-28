@@ -24,12 +24,15 @@ data class OfflineBasketDraft(
 )
 
 @Serializable
-enum class OutboxStatus {
+enum class OutboxStatus(val wireName: String) {
     @SerialName("pendingReconciliation")
-    PENDING_RECONCILIATION,
+    PENDING_RECONCILIATION("pendingReconciliation"),
 
     @SerialName("reconciled")
-    RECONCILED
+    RECONCILED("reconciled"),
+
+    @SerialName("deadLetter")
+    DEAD_LETTER("deadLetter")
 }
 
 @Serializable
@@ -41,12 +44,15 @@ data class OutboxTransactionRecord(
     val authCodes: List<String>,
     val status: OutboxStatus = OutboxStatus.PENDING_RECONCILIATION,
     val receiptNumber: String? = null,
-    val createdAtEpochMs: Long
+    val createdAtEpochMs: Long,
+    val attemptCount: Int = 0,
+    val nextRetryAtEpochMs: Long = 0L,
+    val lastError: String? = null
 )
 
 @Serializable
 data class OutboxSnapshot(
-    val schemaVersion: Int = 1,
+    val schemaVersion: Int = 2,
     val baskets: Map<String, OfflineBasketDraft> = emptyMap(),
     val transactions: Map<String, OutboxTransactionRecord> = emptyMap()
 )
@@ -174,13 +180,27 @@ class IdempotentOutbox(private val store: OutboxStore) {
         true
     }
 
+    suspend fun transaction(idempotencyKey: String): OutboxTransactionRecord? = mutex.withLock {
+        store.read().transactions[idempotencyKey]
+    }
+
     suspend fun pendingTransactions(): List<OutboxTransactionRecord> = mutex.withLock {
         store.read().transactions.values
             .filter { it.status == OutboxStatus.PENDING_RECONCILIATION }
             .sortedBy { it.createdAtEpochMs }
     }
 
-    suspend fun markReconciled(idempotencyKey: String, receiptNumber: String) = mutex.withLock {
+    suspend fun deadLetterTransactions(): List<OutboxTransactionRecord> = mutex.withLock {
+        store.read().transactions.values
+            .filter { it.status == OutboxStatus.DEAD_LETTER }
+            .sortedBy { it.createdAtEpochMs }
+    }
+
+    suspend fun markReconciled(
+        idempotencyKey: String,
+        receiptNumber: String,
+        incrementAttempt: Boolean = false
+    ) = mutex.withLock {
         val trimmedReceipt = receiptNumber.trim()
         require(trimmedReceipt.isNotEmpty()) { "receiptNumber must not be blank" }
         val snapshot = store.read()
@@ -188,7 +208,39 @@ class IdempotentOutbox(private val store: OutboxStore) {
         if (existing.status == OutboxStatus.RECONCILED) return
         val updated = existing.copy(
             status = OutboxStatus.RECONCILED,
-            receiptNumber = trimmedReceipt
+            receiptNumber = trimmedReceipt,
+            attemptCount = if (incrementAttempt) existing.attemptCount + 1 else existing.attemptCount,
+            nextRetryAtEpochMs = 0L,
+            lastError = null
+        )
+        store.write(snapshot.copy(transactions = snapshot.transactions + (idempotencyKey to updated)))
+    }
+
+    suspend fun recordTransientFailure(
+        idempotencyKey: String,
+        reason: String,
+        nextRetryAtEpochMs: Long
+    ) = mutex.withLock {
+        val snapshot = store.read()
+        val existing = snapshot.transactions[idempotencyKey] ?: return
+        if (existing.status != OutboxStatus.PENDING_RECONCILIATION) return
+        val updated = existing.copy(
+            attemptCount = existing.attemptCount + 1,
+            nextRetryAtEpochMs = maxOf(0L, nextRetryAtEpochMs),
+            lastError = reason
+        )
+        store.write(snapshot.copy(transactions = snapshot.transactions + (idempotencyKey to updated)))
+    }
+
+    suspend fun markDeadLetter(idempotencyKey: String, reason: String) = mutex.withLock {
+        val snapshot = store.read()
+        val existing = snapshot.transactions[idempotencyKey] ?: return
+        if (existing.status != OutboxStatus.PENDING_RECONCILIATION) return
+        val updated = existing.copy(
+            status = OutboxStatus.DEAD_LETTER,
+            attemptCount = existing.attemptCount + 1,
+            nextRetryAtEpochMs = 0L,
+            lastError = reason
         )
         store.write(snapshot.copy(transactions = snapshot.transactions + (idempotencyKey to updated)))
     }
