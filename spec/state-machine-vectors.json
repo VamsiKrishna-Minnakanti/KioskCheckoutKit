@@ -1,0 +1,82 @@
+{
+  "schemaVersion": "1.0.0",
+  "description": "Shared cross-platform deterministic state-machine conformance vectors for KioskCheckoutKit (Swift 6 + Kotlin).",
+  "vectors": [
+    {
+      "id": "happy_path_single_tender",
+      "description": "Idle -> Scanning -> Tendering -> TerminalAuthorizing -> OutboxReconciling -> Completed",
+      "steps": [
+        { "event": { "type": "startSession", "basketId": "B-100" }, "expectedState": "scanning" },
+        { "event": { "type": "scanItem", "sku": "SKU-MILK", "name": "Whole Milk", "unitPriceMinor": 499, "taxable": false, "ageRestricted": false, "requiresWeightCheck": false }, "expectedState": "scanning" },
+        { "event": { "type": "proceedToTender" }, "expectedState": "tendering", "expectedRemainingMinor": 499 },
+        { "event": { "type": "beginPayment", "attemptId": "ATT-1", "idempotencyKey": "KEY-1", "amountMinor": 499, "tenderKind": "card" }, "expectedState": "terminalAuthorizing" },
+        { "event": { "type": "terminalApproved", "attemptId": "ATT-1", "approvedMinor": 499, "authCode": "AUTH01" }, "expectedState": "outboxReconciling", "expectedRemainingMinor": 0 },
+        { "event": { "type": "outboxReconciled", "receiptNumber": "RCPT-100" }, "expectedState": "completed" }
+      ]
+    },
+    {
+      "id": "age_restriction_intervention_gate",
+      "description": "Scanning an age-restricted item blocks tender until attendant approves",
+      "steps": [
+        { "event": { "type": "startSession", "basketId": "B-101" }, "expectedState": "scanning" },
+        { "event": { "type": "scanItem", "sku": "SKU-BEV", "name": "Restricted Beverage", "unitPriceMinor": 1200, "taxable": true, "ageRestricted": true, "requiresWeightCheck": false }, "expectedState": "interventionRequired" },
+        { "event": { "type": "proceedToTender" }, "expectedState": "interventionRequired", "expectedEffect": "transitionRejected" },
+        { "event": { "type": "attendantApprove", "attendantId": "ATTEND-42" }, "expectedState": "scanning" },
+        { "event": { "type": "proceedToTender" }, "expectedState": "tendering" }
+      ]
+    },
+    {
+      "id": "partial_approval_split_tender",
+      "description": "Partial approval returns to Tendering with remaining balance for second tender",
+      "steps": [
+        { "event": { "type": "startSession", "basketId": "B-102" }, "expectedState": "scanning" },
+        { "event": { "type": "scanItem", "sku": "SKU-COFFEE", "name": "Artisan Coffee", "unitPriceMinor": 1000, "taxable": false, "ageRestricted": false, "requiresWeightCheck": false }, "expectedState": "scanning" },
+        { "event": { "type": "proceedToTender" }, "expectedState": "tendering", "expectedRemainingMinor": 1000 },
+        { "event": { "type": "beginPayment", "attemptId": "ATT-PART-1", "idempotencyKey": "KEY-P1", "amountMinor": 1000, "tenderKind": "card" }, "expectedState": "terminalAuthorizing" },
+        { "event": { "type": "terminalPartialApproval", "attemptId": "ATT-PART-1", "approvedMinor": 600, "authCode": "PART01" }, "expectedState": "tendering", "expectedRemainingMinor": 400 },
+        { "event": { "type": "beginPayment", "attemptId": "ATT-PART-2", "idempotencyKey": "KEY-P2", "amountMinor": 400, "tenderKind": "card" }, "expectedState": "terminalAuthorizing" },
+        { "event": { "type": "terminalApproved", "attemptId": "ATT-PART-2", "approvedMinor": 400, "authCode": "PART02" }, "expectedState": "outboxReconciling", "expectedRemainingMinor": 0 }
+      ]
+    },
+    {
+      "id": "race_guard_scan_during_authorizing",
+      "description": "Rapid barcode scan during TerminalAuthorizing is ignored and never corrupts tender",
+      "steps": [
+        { "event": { "type": "startSession", "basketId": "B-103" }, "expectedState": "scanning" },
+        { "event": { "type": "scanItem", "sku": "SKU-1", "name": "Water", "unitPriceMinor": 250, "taxable": false, "ageRestricted": false, "requiresWeightCheck": false }, "expectedState": "scanning" },
+        { "event": { "type": "proceedToTender" }, "expectedState": "tendering", "expectedRemainingMinor": 250 },
+        { "event": { "type": "beginPayment", "attemptId": "ATT-RACE-1", "idempotencyKey": "KEY-R1", "amountMinor": 250, "tenderKind": "card" }, "expectedState": "terminalAuthorizing" },
+        { "event": { "type": "scanItem", "sku": "SKU-LATE", "name": "Candy", "unitPriceMinor": 199, "taxable": false, "ageRestricted": false, "requiresWeightCheck": false }, "expectedState": "terminalAuthorizing", "expectedEffect": "scanIgnored" },
+        { "event": { "type": "beginPayment", "attemptId": "ATT-DUP", "idempotencyKey": "KEY-DUP", "amountMinor": 250, "tenderKind": "card" }, "expectedState": "terminalAuthorizing", "expectedEffect": "duplicateSubmissionBlocked" },
+        { "event": { "type": "terminalApproved", "attemptId": "ATT-RACE-1", "approvedMinor": 250, "authCode": "OK99" }, "expectedState": "outboxReconciling", "expectedRemainingMinor": 0 }
+      ]
+    },
+    {
+      "id": "race_guard_stale_terminal_callback",
+      "description": "Late callback from a timed-out attempt does not corrupt a subsequent payment attempt",
+      "steps": [
+        { "event": { "type": "startSession", "basketId": "B-104" }, "expectedState": "scanning" },
+        { "event": { "type": "scanItem", "sku": "SKU-2", "name": "Notebook", "unitPriceMinor": 500, "taxable": false, "ageRestricted": false, "requiresWeightCheck": false }, "expectedState": "scanning" },
+        { "event": { "type": "proceedToTender" }, "expectedState": "tendering", "expectedRemainingMinor": 500 },
+        { "event": { "type": "beginPayment", "attemptId": "ATT-OLD", "idempotencyKey": "KEY-OLD", "amountMinor": 500, "tenderKind": "card" }, "expectedState": "terminalAuthorizing" },
+        { "event": { "type": "terminalFault", "attemptId": "ATT-OLD", "faultKind": "timeout" }, "expectedState": "faultRecovery" },
+        { "event": { "type": "retryTender" }, "expectedState": "tendering", "expectedRemainingMinor": 500 },
+        { "event": { "type": "beginPayment", "attemptId": "ATT-NEW", "idempotencyKey": "KEY-NEW", "amountMinor": 500, "tenderKind": "card" }, "expectedState": "terminalAuthorizing" },
+        { "event": { "type": "terminalApproved", "attemptId": "ATT-OLD", "approvedMinor": 500, "authCode": "LATE-GHOST" }, "expectedState": "terminalAuthorizing", "expectedEffect": "staleTerminalCallbackIgnored" },
+        { "event": { "type": "terminalApproved", "attemptId": "ATT-NEW", "approvedMinor": 500, "authCode": "AUTH-NEW" }, "expectedState": "outboxReconciling", "expectedRemainingMinor": 0 }
+      ]
+    },
+    {
+      "id": "network_drop_after_auth_void_recovery",
+      "description": "NetworkDropAfterAuth enters FaultRecovery requiring void check, then recovers idempotently to Tendering",
+      "steps": [
+        { "event": { "type": "startSession", "basketId": "B-105" }, "expectedState": "scanning" },
+        { "event": { "type": "scanItem", "sku": "SKU-3", "name": "Headphones", "unitPriceMinor": 2500, "taxable": false, "ageRestricted": false, "requiresWeightCheck": false }, "expectedState": "scanning" },
+        { "event": { "type": "proceedToTender" }, "expectedState": "tendering", "expectedRemainingMinor": 2500 },
+        { "event": { "type": "beginPayment", "attemptId": "ATT-NET-1", "idempotencyKey": "KEY-NET-1", "amountMinor": 2500, "tenderKind": "card" }, "expectedState": "terminalAuthorizing" },
+        { "event": { "type": "terminalFault", "attemptId": "ATT-NET-1", "faultKind": "networkDropAfterAuth" }, "expectedState": "faultRecovery" },
+        { "event": { "type": "voidRecoveryCompleted", "attemptId": "ATT-NET-1" }, "expectedState": "tendering", "expectedRemainingMinor": 2500 }
+      ]
+    }
+  ]
+}

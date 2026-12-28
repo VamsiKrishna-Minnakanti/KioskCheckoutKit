@@ -1,0 +1,109 @@
+{
+  "schemaVersion": "1.0.0",
+  "description": "Shared cross-platform deterministic minor-unit basket, tax, and cash-rounding conformance vectors.",
+  "vectors": [
+    {
+      "id": "us_mixed_taxable_and_exempt",
+      "taxRateBasisPoints": 825,
+      "roundingMode": "halfUp",
+      "cashRoundingIncrementMinor": 1,
+      "items": [
+        { "sku": "MILK", "unitPriceMinor": 499, "quantity": 1, "discountMinor": 0, "taxable": false },
+        { "sku": "MUG", "unitPriceMinor": 1299, "quantity": 2, "discountMinor": 100, "taxable": true }
+      ],
+      "expected": {
+        "subtotalMinor": 3097,
+        "discountTotalMinor": 100,
+        "taxableSubtotalMinor": 2498,
+        "taxTotalMinor": 206,
+        "grandTotalMinor": 3203,
+        "cashTotalMinor": 3203
+      }
+    },
+    {
+      "id": "canada_swedish_5_cent_cash_rounding_up",
+      "taxRateBasisPoints": 1300,
+      "roundingMode": "halfUp",
+      "cashRoundingIncrementMinor": 5,
+      "items": [
+        { "sku": "PEN", "unitPriceMinor": 101, "quantity": 1, "discountMinor": 0, "taxable": true }
+      ],
+      "expected": {
+        "subtotalMinor": 101,
+        "discountTotalMinor": 0,
+        "taxableSubtotalMinor": 101,
+        "taxTotalMinor": 13,
+        "grandTotalMinor": 114,
+        "cashTotalMinor": 115
+      }
+    },
+    {
+      "id": "canada_swedish_5_cent_cash_rounding_exact_down",
+      "taxRateBasisPoints": 500,
+      "roundingMode": "halfUp",
+      "cashRoundingIncrementMinor": 5,
+      "items": [
+        { "sku": "CARD", "unitPriceMinor": 102, "quantity": 1, "discountMinor": 0, "taxable": false }
+      ],
+      "expected": {
+        "subtotalMinor": 102,
+        "discountTotalMinor": 0,
+        "taxableSubtotalMinor": 0,
+        "taxTotalMinor": 0,
+        "grandTotalMinor": 102,
+        "cashTotalMinor": 100
+      }
+    },
+    {
+      "id": "half_even_bankers_rounding_to_even_up",
+      "taxRateBasisPoints": 500,
+      "roundingMode": "halfEven",
+      "cashRoundingIncrementMinor": 1,
+      "items": [
+        { "sku": "ITEM-A", "unitPriceMinor": 110, "quantity": 1, "discountMinor": 0, "taxable": true }
+      ],
+      "expected": {
+        "subtotalMinor": 110,
+        "discountTotalMinor": 0,
+        "taxableSubtotalMinor": 110,
+        "taxTotalMinor": 6,
+        "grandTotalMinor": 116,
+        "cashTotalMinor": 116
+      }
+    },
+    {
+      "id": "half_even_bankers_rounding_to_even_down",
+      "taxRateBasisPoints": 500,
+      "roundingMode": "halfEven",
+      "cashRoundingIncrementMinor": 1,
+      "items": [
+        { "sku": "ITEM-B", "unitPriceMinor": 90, "quantity": 1, "discountMinor": 0, "taxable": true }
+      ],
+      "expected": {
+        "subtotalMinor": 90,
+        "discountTotalMinor": 0,
+        "taxableSubtotalMinor": 90,
+        "taxTotalMinor": 4,
+        "grandTotalMinor": 94,
+        "cashTotalMinor": 94
+      }
+    },
+    {
+      "id": "discount_capped_at_line_subtotal",
+      "taxRateBasisPoints": 800,
+      "roundingMode": "halfUp",
+      "cashRoundingIncrementMinor": 1,
+      "items": [
+        { "sku": "FREEBIE", "unitPriceMinor": 300, "quantity": 1, "discountMinor": 500, "taxable": true }
+      ],
+      "expected": {
+        "subtotalMinor": 300,
+        "discountTotalMinor": 300,
+        "taxableSubtotalMinor": 0,
+        "taxTotalMinor": 0,
+        "grandTotalMinor": 0,
+        "cashTotalMinor": 0
+      }
+    }
+  ]
+}
