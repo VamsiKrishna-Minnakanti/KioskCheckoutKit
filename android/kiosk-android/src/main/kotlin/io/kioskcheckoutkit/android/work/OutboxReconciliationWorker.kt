@@ -12,10 +12,13 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import io.kioskcheckoutkit.core.outbox.OutboxReconciler
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CancellationException
 
 /**
  * WorkManager [CoroutineWorker] driving [OutboxReconciler] when network connectivity is available.
- * Returns [Result.retry] if transient failures remain, and [Result.success] when all due items settle.
+ *
+ * Applications using the default [WorkerFactory] must register [reconcilerProvider] inside
+ * `Application.onCreate()` so background retries survive process death.
  */
 class OutboxReconciliationWorker(
     appContext: Context,
@@ -24,7 +27,7 @@ class OutboxReconciliationWorker(
 
     override suspend fun doWork(): Result {
         val reconciler = reconcilerProvider?.invoke(applicationContext)
-            ?: return Result.failure()
+            ?: return if (runAttemptCount < MAX_PROVIDER_RETRY_ATTEMPTS) Result.retry() else Result.failure()
 
         return try {
             val report = reconciler.reconcileDue(clockMs())
@@ -33,12 +36,17 @@ class OutboxReconciliationWorker(
             } else {
                 Result.success()
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (_: Exception) {
-            Result.retry()
+            if (runAttemptCount < MAX_UNEXPECTED_RETRY_ATTEMPTS) Result.retry() else Result.failure()
         }
     }
 
     companion object {
+        private const val MAX_PROVIDER_RETRY_ATTEMPTS = 3
+        private const val MAX_UNEXPECTED_RETRY_ATTEMPTS = 5
+
         @Volatile
         var reconcilerProvider: ((Context) -> OutboxReconciler)? = null
 
@@ -49,6 +57,8 @@ class OutboxReconciliationWorker(
 
 /**
  * Factory and enqueue helper for unique network-constrained [OutboxReconciliationWorker] jobs.
+ * Uses [ExistingWorkPolicy.APPEND_OR_REPLACE] so transactions enqueued during an active run are
+ * never dropped.
  */
 object OutboxWorkScheduler {
     const val UNIQUE_WORK_NAME = "kiosk_checkout_outbox_reconciliation"
@@ -71,7 +81,7 @@ object OutboxWorkScheduler {
     fun enqueueUnique(context: Context, backoffDelaySeconds: Long = 30L) {
         WorkManager.getInstance(context).enqueueUniqueWork(
             UNIQUE_WORK_NAME,
-            ExistingWorkPolicy.KEEP,
+            ExistingWorkPolicy.APPEND_OR_REPLACE,
             buildOneTimeRequest(backoffDelaySeconds)
         )
     }
